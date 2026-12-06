@@ -17,6 +17,7 @@
 #include "onednn_intel_devices.hpp"
 
 #include "gemmstone/problem.hpp"
+#include "../esimd/cp_esimd_scan.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,7 +26,56 @@
 #include <cstring>
 #include <fstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#undef min
+#undef max
+#else
+#include <dlfcn.h>
+#endif
+
 namespace {
+
+/* CP_INTEL_GEMM selects the optional signed ESIMD scan. */
+const char *intel_gemm_mode() {
+    const char *v = std::getenv("CP_INTEL_GEMM");
+    return (v && *v) ? v : "auto";
+}
+
+void *esimd_dlopen(const std::string &path) {
+#ifdef _WIN32
+    /* UR's Windows proxy loads the real loader and adapters by name, outside
+     * the PE import chain. Keep the trusted kernels directory in the process
+     * search path for these later loads; LOAD_WITH_ALTERED_SEARCH_PATH alone
+     * only resolves the initial imports. This also removes cwd from DLL search. */
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+    const size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos || !SetDllDirectoryA(path.substr(0, slash).c_str())) {
+        return nullptr;
+    }
+    return reinterpret_cast<void *>(
+            LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH));
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void *esimd_dlsym(void *lib, const char *name) {
+#ifdef _WIN32
+    return reinterpret_cast<void *>(GetProcAddress(static_cast<HMODULE>(lib), name));
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+void esimd_dlclose(void *lib) {
+#ifdef _WIN32
+    FreeLibrary(static_cast<HMODULE>(lib));
+#else
+    dlclose(lib);
+#endif
+}
+
 
 /* CASE5_PREP_ASYNC=0: the fused scan waits for the attempt prep again (clFinish after the dummy row, after the
    packed A and at scan start, blocking found-flag reset), as before 2026-11-19. */
@@ -178,6 +228,7 @@ int64_t Case33GemmOnednn::panel_offset_b_(int64_t col_offset) const {
 }
 
 Case33GemmOnednn::~Case33GemmOnednn() {
+    release_esimd_();
     if (jackpot_kernel_) {
         clReleaseKernel(jackpot_kernel_);
         jackpot_kernel_ = nullptr;
@@ -261,6 +312,24 @@ bool Case33GemmOnednn::setup_dims_(int M, int N, int K) {
     lda_ = a_row_major_ ? case5_ngen::pad_ld_int8(K_) : case5_ngen::pad_ld_int8(M_);
     ldb_ = b_row_major_ ? case5_ngen::pad_ld_int8(N_) : case5_ngen::pad_ld_int8(K_);
     ldc_ = case5_ngen::pad_ld_int8(M_);
+
+    if (esimd_) {
+        const auto fits_panels = [](int dim, int batch, int tile) {
+            const int span = batch * CP_ESIMD_HASH_TILE;
+            return dim > 0 && dim % tile == 0 && (dim <= span || span % tile == 0);
+        };
+        if (K_ != CP_ESIMD_K || M_ % PP_ROW_PERIOD != 0 || N_ % PP_COL_PERIOD != 0 ||
+            !fits_panels(M_, row_period_batch_, esimd_tile_m_) ||
+            !fits_panels(N_, col_period_batch_, esimd_tile_n_)) {
+            std::fprintf(stderr, "[onednn] ESIMD needs K=%d and panels aligned to %dx%d\n",
+                         CP_ESIMD_K, esimd_tile_m_, esimd_tile_n_);
+            return false;
+        }
+        lda_ = ldb_ = K_;
+        hash_tile_rows_ = M_ / CP_ESIMD_HASH_TILE;
+        hash_tile_cols_ = N_ / CP_ESIMD_HASH_TILE;
+        return true;
+    }
 
     constexpr int milestone_k = 128;
     if (info_.unrollK <= 0 || (K_ % info_.unrollK) != 0) {
@@ -505,6 +574,8 @@ bool Case33GemmOnednn::ensure_jackpot_bufs_() {
 bool Case33GemmOnednn::init_context(int device_index, int platform_filter) {
     available_ = false;
     context_ready_ = false;
+    release_esimd_();
+    prep_.set_esimd_layout(0);
     std::snprintf(backend_, sizeof(backend_), "unavailable");
 
     const std::vector<OclDeviceInfo> intel_gpus =
@@ -559,6 +630,33 @@ bool Case33GemmOnednn::init_context(int device_index, int platform_filter) {
         std::fprintf(stderr, "[onednn] GPU matrix prep init failed; using CPU fallback\n");
     }
     const64_ = const64_req_ && prep_ready_ && a_row_major_ && !b_row_major_;
+    const bool require_esimd = std::strcmp(intel_gemm_mode(), "esimd") == 0;
+    // The ESIMD plugin scans signed zero-B operands. Keep the upstream constant-64 default.
+    if ((!const64_ || require_esimd) && prep_.supports_esimd_layout() && try_init_esimd_()) {
+        if (setup_dims_(init_m, init_n, K_DIM)) {
+            const64_ = false;
+            prep_.set_const_signal(0);
+            prep_.set_esimd_layout(esimd_es_);
+            info_ = {};
+            info_.xorSubM = info_.xorSubN = CP_ESIMD_HASH_TILE;
+            info_.unrollM = esimd_tile_m_;
+            info_.unrollN = esimd_tile_n_;
+            info_.strategy.systolic = true;
+            device_name_ = ocl_.device_name;
+            platform_name_ = ocl_.platform_name;
+            device_flat_index_ = ocl_.device_flat_index;
+            std::snprintf(backend_, sizeof(backend_), "ESIMD XMX scan (execution size %d, "
+                          "%dx%d work-group tile, in-kernel jackpot)",
+                          esimd_es_, esimd_tile_m_, esimd_tile_n_);
+            context_ready_ = true;
+            return true;
+        }
+        release_esimd_();
+    }
+    if (require_esimd) {
+        std::snprintf(backend_, sizeof(backend_), "CP_INTEL_GEMM=esimd unavailable");
+        return false;
+    }
     build_dims.unsigned_ab = const64_;
 
     std::string ngen_err;
@@ -716,7 +814,7 @@ bool Case33GemmOnednn::upload_b_(const int8_t *b_bt_rowmajor) {
 
 bool Case33GemmOnednn::prepare_job(int M, int N, int K, const int8_t *b_rowmajor) {
     available_ = false;
-    if (!context_ready_ || !kernel_ || !b_rowmajor) {
+    if (!context_ready_ || !kernel_ || esimd_ || !b_rowmajor) {
         return false;
     }
     if (!setup_dims_(M, N, K)) {
@@ -734,7 +832,7 @@ bool Case33GemmOnednn::prepare_job(int M, int N, int K, const int8_t *b_rowmajor
 
 bool Case33GemmOnednn::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_seed[32]) {
     available_ = false;
-    if (!context_ready_ || !kernel_ || !b_noise_seed || !prep_ready_) {
+    if (!context_ready_ || (!kernel_ && !esimd_) || !b_noise_seed || !prep_ready_) {
         return false;
     }
     if (!setup_dims_(M, N, K)) {
@@ -777,7 +875,7 @@ bool Case33GemmOnednn::prepare_job_gpu_const64(int M, int N, int K, const uint8_
 }
 
 bool Case33GemmOnednn::prepare_attempt_a(const int8_t *a_rowmajor) {
-    if (!available_ || !a_rowmajor) {
+    if (!available_ || esimd_ || !a_rowmajor) {
         return false;
     }
     return upload_a_(a_rowmajor);
@@ -1503,6 +1601,156 @@ static bool profile_scan_enabled() {
     return on;
 }
 
+bool Case33GemmOnednn::try_init_esimd_() {
+    const char *mode = intel_gemm_mode();
+    const bool required = !std::strcmp(mode, "esimd");
+    if (!std::strcmp(mode, "gemmstone")) {
+        return false;
+    }
+    if (fused_jackpot_ || !a_row_major_ || b_row_major_) {
+        if (required) {
+            std::fprintf(stderr, "[onednn] ESIMD scan needs layout TN without --fused-jackpot\n");
+        }
+        return false;
+    }
+#ifdef _WIN32
+    const std::string path = cp_ocl_kernel_dir() + "\\cp_esimd.dll";
+#else
+    const std::string path = cp_ocl_kernel_dir() + "/libcp_esimd.so";
+#endif
+    void *lib = esimd_dlopen(path);
+    if (!lib) {
+        if (required) {
+            std::fprintf(stderr, "[onednn] cannot load %s\n", path.c_str());
+        }
+        return false;
+    }
+    auto version = reinterpret_cast<cp_esimd_abi_version_fn>(esimd_dlsym(lib, "cp_esimd_abi_version"));
+    auto create = reinterpret_cast<cp_esimd_create_fn>(esimd_dlsym(lib, "cp_esimd_create"));
+    void *panel = esimd_dlsym(lib, "cp_esimd_scan_panel");
+    void *wait = esimd_dlsym(lib, "cp_esimd_wait");
+    void *destroy = esimd_dlsym(lib, "cp_esimd_destroy");
+    if (!version || !create || !panel || !wait || !destroy || version() != CP_ESIMD_ABI_VERSION) {
+        std::fprintf(stderr, "[onednn] %s: missing symbols or ABI mismatch\n", path.c_str());
+        esimd_dlclose(lib);
+        return false;
+    }
+    CpEsimdInfo info{};
+    char err[256] = {};
+    CpEsimdScan *scan = create(ocl_.context, ocl_.device, ocl_.queue, &info, err, sizeof(err));
+    if (!scan) {
+        if (required) {
+            std::fprintf(stderr, "[onednn] ESIMD scan unavailable: %s\n", err);
+        }
+        esimd_dlclose(lib);
+        return false;
+    }
+    if ((info.exec_size != 8 && info.exec_size != 16) ||
+        info.tile_m <= 0 || info.tile_m % CP_ESIMD_HASH_TILE != 0 ||
+        info.tile_n <= 0 || info.tile_n % CP_ESIMD_HASH_TILE != 0) {
+        reinterpret_cast<cp_esimd_destroy_fn>(destroy)(scan);
+        esimd_dlclose(lib);
+        return false;
+    }
+    esimd_found_ = ocl_.alloc_buffer(4 * sizeof(int), CL_MEM_READ_WRITE);
+    if (!esimd_found_) {
+        reinterpret_cast<cp_esimd_destroy_fn>(destroy)(scan);
+        esimd_dlclose(lib);
+        return false;
+    }
+    esimd_lib_ = lib;
+    esimd_scan_ = scan;
+    esimd_panel_fn_ = panel;
+    esimd_wait_fn_ = wait;
+    esimd_destroy_fn_ = destroy;
+    esimd_es_ = info.exec_size;
+    esimd_tile_m_ = info.tile_m;
+    esimd_tile_n_ = info.tile_n;
+    esimd_ = true;
+    return true;
+}
+
+void Case33GemmOnednn::release_esimd_() {
+    if (esimd_scan_) {
+        reinterpret_cast<cp_esimd_destroy_fn>(esimd_destroy_fn_)(esimd_scan_);
+        esimd_scan_ = nullptr;
+    }
+    if (esimd_found_) {
+        clReleaseMemObject(esimd_found_);
+        esimd_found_ = nullptr;
+    }
+    if (esimd_lib_) {
+        esimd_dlclose(esimd_lib_);
+        esimd_lib_ = nullptr;
+    }
+    esimd_ = false;
+}
+
+bool Case33GemmOnednn::scan_esimd_(const uint32_t *a_key, const uint32_t *bound,
+                                   int *out_found, int *out_t_rows, int *out_t_cols,
+                                   uint64_t *out_tiles_scanned,
+                                   const std::function<bool()> &should_cancel,
+                                   const std::function<void(uint64_t)> &on_progress) {
+    uint32_t device_key[8];
+    if (!a_key) {
+        if (!ocl_.read_buffer(prep_.a_key_buffer(), device_key, sizeof(device_key))) {
+            return false;
+        }
+        a_key = device_key;
+    }
+    int hit[4] = {};
+    if (!ocl_.write_buffer(esimd_found_, hit, sizeof(hit))) {
+        return false;
+    }
+    auto scan_panel = reinterpret_cast<cp_esimd_scan_panel_fn>(esimd_panel_fn_);
+    uint64_t tiles = 0;
+    for (int r = 0; r < hash_tile_rows_ && !hit[0]; r += row_period_batch_) {
+        const int rows = std::min(row_period_batch_, hash_tile_rows_ - r);
+        for (int c = 0; c < hash_tile_cols_ && !hit[0]; c += col_period_batch_) {
+            if (should_cancel && should_cancel()) {
+                return false;
+            }
+            const int cols = std::min(col_period_batch_, hash_tile_cols_ - c);
+            void *done = nullptr;
+            const int rc = scan_panel(esimd_scan_, a_buf_, b_buf_, esimd_found_,
+                                      r * CP_ESIMD_HASH_TILE, c * CP_ESIMD_HASH_TILE,
+                                      rows * CP_ESIMD_HASH_TILE, cols * CP_ESIMD_HASH_TILE,
+                                      a_key, bound, &done);
+            cl_event event = static_cast<cl_event>(done);
+            // The next panel can write the same record, so complete this read first.
+            const bool ok = rc == 0 && event &&
+                    clEnqueueReadBuffer(ocl_.queue, esimd_found_, CL_TRUE, 0, sizeof(hit), hit,
+                                        1, &event, nullptr) == CL_SUCCESS;
+            if (event) {
+                clReleaseEvent(event);
+            }
+            if (!ok) {
+                reinterpret_cast<cp_esimd_wait_fn>(esimd_wait_fn_)(esimd_scan_);
+                return false;
+            }
+            tiles += static_cast<uint64_t>(rows) * cols;
+            if (on_progress) {
+                on_progress(tiles);
+            }
+        }
+    }
+    if (out_tiles_scanned) {
+        *out_tiles_scanned = tiles;
+    }
+    if (hit[0]) {
+        if (out_found) {
+            *out_found = 1;
+        }
+        if (out_t_rows) {
+            *out_t_rows = hit[1];
+        }
+        if (out_t_cols) {
+            *out_t_cols = hit[2];
+        }
+    }
+    return true;
+}
+
 bool Case33GemmOnednn::ensure_pipeline_(int panel_tile_count) {
     if (!pipe_queue_) {
         cl_int err = CL_SUCCESS;
@@ -1603,8 +1851,10 @@ int Case33GemmOnednn::scan_pipelined_(int *out_found, int *out_t_rows, int *out_
         release(gemm_ev[s]);
         gemm_ev[s] = gemm_done;
         release(rd_ev[s]);
+        // The jackpot flag is shared by both slots.
+        const cl_event jackpot_wait[] = {gemm_ev[s], rd_ev[s ^ 1]};
         if (!enqueue_jackpot_panel_(pipe_queue_, pipe_tile_xor_[s], p.tile_count, p.tile_cols,
-                                    p.tr_base, p.tc_base, 1, &gemm_ev[s], &jp_ev[s]) ||
+                                    p.tr_base, p.tc_base, i ? 2 : 1, jackpot_wait, &jp_ev[s]) ||
             clEnqueueReadBuffer(pipe_queue_, found_buf_, CL_FALSE, flag_off, sizeof(int),
                                 &pipe_found_host_[s], 1, &jp_ev[s], &rd_ev[s]) != CL_SUCCESS) {
             ok = false;
@@ -1630,7 +1880,7 @@ int Case33GemmOnednn::scan_pipelined_(int *out_found, int *out_t_rows, int *out_
             found = pipe_found_host_[ps] != 0;
         }
     }
-    clFinish(pipe_queue_);
+    ok = clFinish(pipe_queue_) == CL_SUCCESS && ok;
     if (profile && !prof_gemm.empty()) {
         const double host_s =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - host_t0).count();
@@ -1670,11 +1920,14 @@ int Case33GemmOnednn::scan_pipelined_(int *out_found, int *out_t_rows, int *out_
     }
     if (ok && !found) {
         const int last = static_cast<int>((panels.size() - 1) & 1);
-        tiles_scanned += static_cast<uint64_t>(panels.back().tile_count);
-        if (on_progress) {
-            on_progress(tiles_scanned);
+        ok = clWaitForEvents(1, &rd_ev[last]) == CL_SUCCESS;
+        if (ok) {
+            tiles_scanned += static_cast<uint64_t>(panels.back().tile_count);
+            if (on_progress) {
+                on_progress(tiles_scanned);
+            }
+            found = pipe_found_host_[last] != 0;
         }
-        found = pipe_found_host_[last] != 0;
     }
     for (int s = 0; s < 2; ++s) {
         release(gemm_ev[s]);
@@ -1893,13 +2146,6 @@ bool Case33GemmOnednn::scan_for_share(const uint32_t a_key8[8], const uint32_t b
     if (!available_ || !bound) {   // a_key8 == nullptr: key on the device (see below)
         return false;
     }
-    if (!jackpot_ready_) {
-        return false;
-    }
-    if (!ensure_jackpot_bufs_()) {
-        return false;
-    }
-
     if (out_found) {
         *out_found = 0;
     }
@@ -1911,6 +2157,17 @@ bool Case33GemmOnednn::scan_for_share(const uint32_t a_key8[8], const uint32_t b
     }
     if (out_tiles_scanned) {
         *out_tiles_scanned = 0;
+    }
+
+    if (esimd_) {
+        return scan_esimd_(a_key8, bound, out_found, out_t_rows, out_t_cols,
+                           out_tiles_scanned, should_cancel, on_progress);
+    }
+    if (!jackpot_ready_) {
+        return false;
+    }
+    if (!ensure_jackpot_bufs_()) {
+        return false;
     }
 
     // a_key8 == nullptr: the key is the A noise seed the GPU prep left in prep_.a_key_buffer();

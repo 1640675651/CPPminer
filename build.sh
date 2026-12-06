@@ -142,6 +142,10 @@ ensure_blake3() {
 ensure_onednn_deps() {
     local onednn_dir="${PROJECT_ROOT}/src/onednn"
     local kernel_db="${onednn_dir}/third_party/gemmstone/selector/db/kernel.db"
+    if [[ -n "${ONEDNN_SRC:-}" ]]; then
+        ONEDNN_SRC="$(cd "$ONEDNN_SRC" && pwd)" || fail "Could not resolve ONEDNN_SRC"
+        export ONEDNN_SRC
+    fi
     if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
         # Idempotent: clones the case5 oneDNN fork once, then syncs the vendored copy on every build.
         (cd "${onednn_dir}" && sh prepare_onednn_deps.sh) || fail "prepare_onednn_deps.sh failed"

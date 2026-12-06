@@ -10,6 +10,9 @@
 #   ./prepare_onednn_deps.sh refresh  re-fetch ONEDNN_REF
 set -eu
 
+if [ -n "${ONEDNN_SRC:-}" ]; then
+    ONEDNN_SRC=$(cd "$ONEDNN_SRC" && pwd)
+fi
 cd "$(dirname "$0")"
 
 ONEDNN_REPO="${ONEDNN_REPO:-https://github.com/1640675651/oneDNN.git}"
@@ -25,6 +28,7 @@ valid_root() {
     [ -f "$1/third_party/ngen/ngen.hpp" ] &&
     [ -f "$1/src/gpu/intel/gemm/jit/include/gemmstone/generator.hpp" ] &&
     [ -f "$1/src/gpu/intel/gemm/jit/gemmstone_config.hpp" ] &&
+    [ -f "$1/src/gpu/intel/gemm/jit/selector/db/kernel.db" ] &&
     [ -f "$1/src/gpu/intel/gemm/jit/generator/pieces/case5_tile_xor.cxx" ]
 }
 
@@ -39,11 +43,13 @@ mirror() {   # mirror <src dir> <dst dir>
     fi
 }
 
-# 0 = the clone is at the remote branch tip, or that cannot be checked (offline, ONEDNN_OFFLINE set,
-# ONEDNN_REF is not a branch); 1 = the branch has moved since the clone, so re-fetch.
-branch_current() {
+# Branches and tags may move. Reuse the clone if the remote cannot be checked.
+ref_current() {
     [ -n "${ONEDNN_OFFLINE:-}" ] && return 0
-    remote_head="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$ONEDNN_REPO" "refs/heads/$ONEDNN_REF" 2>/dev/null | cut -f1)" || true
+    remote_head="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$ONEDNN_REPO" \
+        "refs/heads/$ONEDNN_REF" "refs/tags/$ONEDNN_REF" "refs/tags/$ONEDNN_REF^{}" 2>/dev/null |
+        awk '/refs\/heads\// { branch=$1 } /\^{}$/ { peeled=$1 } \
+             /refs\/tags\// && !/\^{}$/ { tag=$1 } END { print branch ? branch : (peeled ? peeled : tag) }')"
     [ -z "$remote_head" ] && return 0
     local_head="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
     [ "$remote_head" = "$local_head" ] && return 0
@@ -56,8 +62,13 @@ if [ -n "${ONEDNN_SRC:-}" ]; then
 else
     ROOT="$FETCH_DIR"
     WANT="$ONEDNN_REPO $ONEDNN_REF"
-    HAVE="$(tr -d '\r' < "$FETCH_STAMP" 2>/dev/null || true)"   # the .bat writes CRLF
-    if [ "$REFRESH" = 1 ] || [ "$HAVE" != "$WANT" ] || ! valid_root "$ROOT" || ! branch_current "$ROOT"; then
+    HAVE=""
+    [ ! -f "$FETCH_STAMP" ] || HAVE="$(tr -d '\r' < "$FETCH_STAMP")"
+    if [ "$REFRESH" = 1 ] || [ "$HAVE" != "$WANT" ] || ! valid_root "$ROOT" || ! ref_current "$ROOT"; then
+        if [ -e "$ROOT/.git" ] && [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
+            echo "Commit or move local changes in $ROOT before selecting $ONEDNN_REF" >&2
+            exit 1
+        fi
         rm -rf "$ROOT" "$FETCH_STAMP"
         mkdir -p "$(dirname "$ROOT")"
         echo "Cloning $ONEDNN_REPO ($ONEDNN_REF) into $ROOT ..."

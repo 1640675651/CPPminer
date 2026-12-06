@@ -19,6 +19,8 @@ The Case 5 modifications to gemmstone and nGEN live in a fork of oneDNN, <https:
 
 On Linux run `sh prepare_onednn_deps.sh` (same behaviour, `refresh` argument too); CMake does not run it automatically there. Arc (XeHPG) results: [docs/intel_a380_onednn.md](../../docs/intel_a380_onednn.md).
 
+Optional ESIMD XMX scan (`-DCP_ENABLE_ESIMD=ON`, oneAPI icpx/icx) is described in [docs/intel_esimd.md](../../docs/intel_esimd.md).
+
 **Important:** `third_party/gemmstone` is generated locally (gitignored). The build re-syncs it from the fork on every configure. If you see errors like `case5TileXorWrap is not a member of gemmstone::GEMMProblem`, the vendored copy is not from the fork (or the branch moved): re-fetch it:
 
 ```bat

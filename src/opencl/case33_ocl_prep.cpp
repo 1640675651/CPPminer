@@ -612,6 +612,10 @@ bool Case33OclPrep::noisy_matrix_rowmajor_(cl_mem out, cl_mem signal, int rows, 
     if (noisy_matrix_rowmajor_wg_(out, signal, rows, K, out_lda, is_b, has_signal)) {
         return true;
     }
+    if (esimd_exec_size_) {
+        std::fprintf(stderr, "[ocl-prep] ESIMD block layout needs the work-group noise kernel\n");
+        return false;
+    }
     cl_int err = CL_SUCCESS;
     err |= clSetKernelArg(k_noisy_rowmajor_, 0, sizeof(cl_mem), &out);
     err |= clSetKernelArg(k_noisy_rowmajor_, 1, sizeof(cl_mem), &d_noise_seed_);
@@ -875,6 +879,10 @@ bool Case33OclPrep::uniform_rows_check_(int rows, int is_b) {
     return same;
 }
 
+bool Case33OclPrep::supports_esimd_layout() const {
+    return ready_ && k_uniform_rows_ && k_noisy_rowmajor_wg_ && prep_wg_enabled();
+}
+
 bool Case33OclPrep::noisy_matrix_rowmajor_wg_(cl_mem out, cl_mem signal, int rows, int K,
                                               int out_lda, int is_b, int has_signal) {
     if (!k_uniform_rows_ || !k_noisy_rowmajor_wg_ || !prep_wg_enabled()) {
@@ -890,7 +898,9 @@ bool Case33OclPrep::noisy_matrix_rowmajor_wg_(cl_mem out, cl_mem signal, int row
     }
     const double t1 = prep_timing_enabled() ? cp_now_sec() : 0.0;
     /* 1024 = NSG_STEP at the kernel's default defines (32 lanes x 4 k x 8 units in flight). */
-    const bool sg = k_noisy_rowmajor_sg_ && prep_sg_enabled() && rank == 128 && (K % 1024) == 0;
+    const int layout = esimd_exec_size_ ? (is_b ? 2 : 1) : 0;
+    const bool sg = !layout && k_noisy_rowmajor_sg_ && prep_sg_enabled() && rank == 128 &&
+                    (K % 1024) == 0;
     if (sg) {
         cl_int err = CL_SUCCESS;
         err |= clSetKernelArg(k_noisy_rowmajor_sg_, 0, sizeof(cl_mem), &out);
@@ -933,6 +943,8 @@ bool Case33OclPrep::noisy_matrix_rowmajor_wg_(cl_mem out, cl_mem signal, int row
     err |= clSetKernelArg(k_noisy_rowmajor_wg_, 6, sizeof(int), &has_signal);
     err |= clSetKernelArg(k_noisy_rowmajor_wg_, 7, sizeof(cl_mem), &signal);
     err |= clSetKernelArg(k_noisy_rowmajor_wg_, 8, sizeof(int), &out_lda);
+    err |= clSetKernelArg(k_noisy_rowmajor_wg_, 9, sizeof(int), &layout);
+    err |= clSetKernelArg(k_noisy_rowmajor_wg_, 10, sizeof(int), &esimd_exec_size_);
     if (err != CL_SUCCESS) {
         return false;
     }
@@ -943,12 +955,14 @@ bool Case33OclPrep::noisy_matrix_rowmajor_wg_(cl_mem out, cl_mem signal, int row
         std::fprintf(stderr, "[ocl-prep] noisy_matrix_rowmajor_wg launch failed; using row path\n");
         return false;
     }
-    clFinish(ocl_->queue);
+    if (clFinish(ocl_->queue) != CL_SUCCESS) {
+        return false;
+    }
     if (prep_timing_enabled()) {
         std::printf("[ocl-prep]   uniform rows %.1fms, noise (local-memory gather) %.1fms\n",
                     (t1 - t0) * 1e3, (cp_now_sec() - t1) * 1e3);
     }
-    if (prep_check_enabled()) {
+    if (!layout && prep_check_enabled()) {
         return noisy_matrix_rowmajor_check_(out, signal, rows, K, out_lda, is_b, has_signal);
     }
     return true;
@@ -1065,6 +1079,10 @@ bool Case33OclPrep::noisy_matrix_colmajor_(cl_mem out, int cols, int K, int ldb,
         return true;
     }
 
+    if (esimd_exec_size_) {
+        std::fprintf(stderr, "[ocl-prep] ESIMD block layout needs the work-group noise kernel\n");
+        return false;
+    }
     const int rank = R_RANK;
     cl_int err = CL_SUCCESS;
     err |= clSetKernelArg(k_noisy_colmajor_, 0, sizeof(cl_mem), &out);

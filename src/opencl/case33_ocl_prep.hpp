@@ -102,6 +102,8 @@ struct Case33OclPrep {
     cl_mem signal_A_buffer() const { return d_A_sig_; }
 
     bool ready() const { return ready_; }
+    bool supports_esimd_layout() const;
+    void set_esimd_layout(int exec_size) { esimd_exec_size_ = exec_size; }
     /* Async attempt prep (the oneDNN fused scan, whose GEMM runs on the same in-order queue): the constant-
        signal attempt prep returns once its kernels are enqueued, without the clFinish after the dummy row and
        after the packed A, so the first panel queues behind it and the scan setup overlaps the rebuild. Any
@@ -250,6 +252,7 @@ private:
     size_t noisy_scratch_cap_ = 0;
     cl_mem d_el_rows_ = nullptr; // rows x R_RANK uniform noise for the work-group path
     size_t el_rows_cap_ = 0;
+    int esimd_exec_size_ = 0;
     bool ensure_el_rows_(size_t bytes);
     bool uniform_rows_(int rows, int is_b);
     bool fused_prepack_a_launch_(cl_kernel k, cl_mem a_buf, int m, int K, int blocks_k,
