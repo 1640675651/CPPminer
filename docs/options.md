@@ -54,7 +54,7 @@ Options that take a value accept `--opt VALUE` or `--opt=VALUE`. An unknown opti
 | `--ocl-tile MxN[/MmMm]` | Register tile: `4x8` (default), `4x4`, `8x8`, or `8x16` (auto on AMD discrete GPUs). Optional `/64x64` or `/128x128` sets the macro (same as `--ocl-macro`) |
 | `--ocl-macro MxN` | Macro block: `64x64` or `128x128` (default `128x128`, independent of tile) |
 | `--ocl-issue MODE` | GEMM issue: `auto` (default), `broadcast` (B-scalar `mad`), or `packed` (per-C `dot4`) |
-| `--ocl-dot MODE` | Dot backend: `auto` (default; AMD sudot→sdot4→KHR→scalar), `sudot`, `sdot4`, `khr`, `force-khr`, `asm`, or `off` |
+| `--ocl-dot MODE` | Dot backend: `auto` (default; AMD: WMMA matrix cores on RDNA3/RDNA4 (gfx11/gfx12)→sudot→sdot4→KHR→scalar; Intel/NVIDIA: KHR→scalar), `sudot`, `sdot4`, `khr`, `force-khr`, `asm`, `wmma` (AMD RDNA3/RDNA4 matrix cores only, no fallback), `dpas` (Intel XMX matrix cores on Arc A/B-series, Arrow Lake-H and Lunar Lake; opt-in, no fallback; selects the 8x16 tile and runs a layout self-test at start-up; about 2.4x the default on a B580 and 1.8x on an A770), or `off`. `wmma` and `dpas` need `--ocl-lds off` and the 8x16 tile |
 | `--ocl-cpm-type T` | Scalar (no int8 dot) MAC: `auto` (default; `mad24` on AMD GCN gfx6-8, else `float`), `float`, `int`, or `mad24` |
 | `--ocl-lds on/off` | Stage A/B panels in `__local` (default `off`) |
 | `--ocl-double-buff on/off` | Register double-buffered GEMM k-group loop (default `off`; faster on some GPUs, but more registers per work-item can spill on others) |
