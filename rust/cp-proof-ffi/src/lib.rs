@@ -50,6 +50,7 @@ enum TileLayout {
     Contiguous4x8 = 4,
     Contiguous16x16 = 5,
     Contiguous4x64 = 6,
+    Onchip8x20 = 7,
 }
 
 impl TileLayout {
@@ -62,7 +63,8 @@ impl TileLayout {
             4 => Ok(Self::Contiguous4x8),
             5 => Ok(Self::Contiguous16x16),
             6 => Ok(Self::Contiguous4x64),
-            _ => Err(format!("invalid tile_layout {v} (expected 0..=6)")),
+            7 => Ok(Self::Onchip8x20),
+            _ => Err(format!("invalid tile_layout {v} (expected 0..=7)")),
         }
     }
 }
@@ -110,6 +112,7 @@ fn row_patterns(layout: TileLayout) -> (&'static [usize], &'static [usize]) {
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         ),
         TileLayout::Contiguous4x64 => (&[0, 1, 2, 3], &CONTIGUOUS_64_COLS),
+        TileLayout::Onchip8x20 => (&CONTIGUOUS_16X16_ROWS[..8], &CONTIGUOUS_64_COLS[..20]),
         TileLayout::Cutlass => (&CUTLASS_ROWS, &CUTLASS_COLS),
     }
 }
@@ -311,7 +314,8 @@ fn write_err(out: Option<&mut [u8]>, msg: &str) {
 /// Build plain_proof base64. Returns 0 on success, -1 on error.
 ///
 /// `tile_layout`: 0 = BzMiner scattered 8x16, 1 = contiguous 8x16, 2 = CUTLASS Case 9 MMA 8x8,
-/// 3 = contiguous 8x8, 4 = contiguous 4x8, 5 = contiguous 16x16, 6 = contiguous 4x64.
+/// 3 = contiguous 8x8, 4 = contiguous 4x8, 5 = contiguous 16x16, 6 = contiguous 4x64,
+/// 7 = on-chip contiguous 8x20.
 /// `mining_config` must be the 52-byte config used for GPU job_key (must match tile_layout).
 /// `bt` may be null: B^T is then all zeros (zero-B mining), proven without a host copy.
 #[no_mangle]
@@ -1117,6 +1121,64 @@ mod tests {
             .expect("witness proof, host zero B^T");
             assert_eq!(got, reference);
         }
+    }
+
+    #[test]
+    fn onchip_8x20_v3_commitment_and_tail() {
+        use primitive_types::U256;
+        use zk_pow::api::proof::IncompleteBlockHeader;
+        use zk_pow::ffi::plain_proof::PlainProof as ZkPlainProof;
+
+        let layout = TileLayout::from_i32(7).unwrap();
+        let (m, n, k, rank) = (65, 84, 4096, 128);
+        let header = [0u8; 76];
+        let cfg = layout_config(layout, k);
+        let mut expected_cfg = [0u8; 52];
+        expected_cfg[..20].copy_from_slice(&[
+            0, 16, 0, 0, 128, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0,
+        ]);
+        assert_eq!(cfg, expected_cfg);
+
+        // The last scannable A ticket ends before the committed entropy row. B's
+        // last full 20-column ticket crosses a subtree boundary and leaves four unused.
+        let mut a = vec![64i8; m * k];
+        a[(m - 1) * k..].copy_from_slice(&test_matrix(1, k, 7));
+        let bt = vec![64i8; n * k];
+        let b64 =
+            build_plain_proof_b64(&header, &cfg, &a, Some(&bt), m, n, k, rank, 56, 60, layout).unwrap();
+        let raw = STANDARD.decode(b64).unwrap();
+        let local: PlainProof = bincode::deserialize(&raw).unwrap();
+        assert_eq!(local.a.row_indices, (56..64).collect::<Vec<_>>());
+        assert_eq!(local.bt.row_indices, (60..80).collect::<Vec<_>>());
+        let mut block_ids = [u32::MAX; 8];
+        unsafe {
+            assert_eq!(
+                cp_proof_witness_blocks(7, 1, 60, n as i32, k as i32, block_ids.as_mut_ptr(), 8),
+                2
+            );
+            assert_eq!(&block_ids[..2], &[0, 1]);
+            assert_eq!(
+                cp_proof_witness_blocks(7, 1, 80, n as i32, k as i32, block_ids.as_mut_ptr(), 8),
+                -1
+            );
+            assert_eq!(
+                cp_proof_witness_blocks(7, 0, 64, m as i32, k as i32, block_ids.as_mut_ptr(), 8),
+                -1
+            );
+        }
+        assert!(proof_rows(&header, &cfg, k, rank, 55, 60, layout).is_err());
+        assert!(proof_rows(&header, &cfg, k, rank, 56, 59, layout).is_err());
+        assert_witness_matches(m, n, k, 56, 60, layout, false);
+
+        let hdr = IncompleteBlockHeader::from_bytes(&header).unwrap();
+        let proof = ZkPlainProof::deserialize_compat(&raw).unwrap();
+        let mut target = [0u8; 32];
+        let upper = U256::MAX / U256::from(655360u64);
+        upper.to_big_endian(&mut target);
+        verify_plain_proof_with_pool_target(&hdr, &proof, &target, 3).unwrap();
+        (upper + U256::one()).to_big_endian(&mut target);
+        assert!(verify_plain_proof_with_pool_target(&hdr, &proof, &target, 3).is_err());
+        assert!(verify_plain_proof_with_pool_target(&hdr, &proof, &[0; 32], 3).is_err());
     }
 
     #[test]

@@ -4,8 +4,6 @@
 
 #include "cp_blake3_device.cuh"
 #include "cp_config.h"
-#define CP_RANGE_MASK 63
-#define CP_ZERO_PT 16
 #define CP_B3_LINES 8
 
 __device__ __constant__ uint8_t CP_SEED_LABEL_A[32] = "A_tensor";

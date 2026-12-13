@@ -10,7 +10,21 @@ option(CP_ENABLE_WGPU   "Build Quantus wgpu GpuEngine backend (Rust FFI)" OFF)
 option(CP_ENABLE_HEXAGON "Build Pearl Hexagon cDSP (HVX) worker (Android/Linux on Snapdragon)" OFF)
 option(CP_ENABLE_INTEL_NPU "Build Pearl Intel NPU worker (OpenVINO + patched NPU compiler)" OFF)
 option(CP_ENABLE_CUBLAS "Link cuBLAS for --cublas-period debug path" OFF)
-option(CP_CUDA_ARCH     "CUDA arch e.g. 75; empty = native" "")
+set(CP_CUDA_ARCH "" CACHE STRING "CUDA architectures (e.g. 61-real;75-real;120); empty = native")
+# The CUDA code is a library of its own, cppminer_cudaN for CUDA toolkit major version N, loaded
+# at run time (include/cp_cuda_backend.h). CP_CUDA_BACKEND builds it with this build's CUDA
+# compiler next to the executable; OFF leaves the executable and its loader, which need no CUDA
+# compiler. CP_CUDA_BACKEND_ONLY builds the library alone, e.g. with another toolkit: a release
+# carries a CUDA 12 and a CUDA 13 library (build.ps1 -CudaRoot 12.9,13.3).
+option(CP_CUDA_BACKEND "With CP_ENABLE_CUDA: build the CUDA backend library cppminer_cudaN too" ON)
+option(CP_CUDA_BACKEND_ONLY "Build only the CUDA backend library cppminer_cudaN" OFF)
+if(CP_CUDA_BACKEND_ONLY)
+    set(CP_ENABLE_CUDA ON)
+    set(CP_CUDA_BACKEND ON)
+    foreach(_cp_b CPU OPENCL ONEDNN WGPU HEXAGON INTEL_NPU)
+        set(CP_ENABLE_${_cp_b} OFF)
+    endforeach()
+endif()
 # Termux + vendor OpenCL: driver needs /vendor libc++, miner needs Termux libc++.
 # Static libc++ lets LD_LIBRARY_PATH prefer /vendor without breaking the binary.
 option(CP_STATIC_LIBCXX "Statically link libc++ (Termux/vendor OpenCL)" OFF)
@@ -29,7 +43,7 @@ if(NOT CP_ENABLE_CPU AND NOT CP_ENABLE_CUDA AND NOT CP_ENABLE_OPENCL AND NOT CP_
 endif()
 
 set(_cp_langs CXX C)
-if(CP_ENABLE_CUDA)
+if(CP_ENABLE_CUDA AND CP_CUDA_BACKEND)
     list(APPEND _cp_langs CUDA)
 endif()
 project(cppminer LANGUAGES ${_cp_langs})
@@ -42,7 +56,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT CP_CUDA_BACKEND_ONLY)
     add_executable(cp_pool_protocol_test
         tests/cp_pool_protocol_test.cpp
         src/common/cp_json_frame.cpp
@@ -63,8 +77,17 @@ if(BUILD_TESTING)
     add_executable(cp_cli_test tests/cp_cli_test.cpp)
     target_include_directories(cp_cli_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME cp_cli COMMAND cp_cli_test)
+    add_executable(cp_cuda_arch_test tests/cp_cuda_arch_test.cpp)
+    target_include_directories(cp_cuda_arch_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME cp_cuda_arch COMMAND cp_cuda_arch_test)
+    add_executable(cp_onchip_layout_test tests/cp_onchip_layout_test.cpp)
+    target_include_directories(cp_onchip_layout_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME cp_onchip_layout COMMAND cp_onchip_layout_test)
+    add_executable(cp_onchip_order_test tests/cp_onchip_order_test.cpp)
+    target_include_directories(cp_onchip_order_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME cp_onchip_order COMMAND cp_onchip_order_test)
 endif()
-if(CP_ENABLE_CUDA)
+if(CP_ENABLE_CUDA AND CP_CUDA_BACKEND)
     set(CMAKE_CUDA_STANDARD 17)
 endif()
 
@@ -111,7 +134,7 @@ set(CP_INCLUDE_DIRS
 
 # Quantus Poseidon2 AVX2 TU (x86 only; non-x86 uses scalar stubs in miner.cpp).
 set(CP_QPOW_AVX2_OBJECTS)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$" AND NOT CP_CUDA_BACKEND_ONLY)
     add_library(cp_qpow_avx2 OBJECT src/qpow/cpu/simd_avx2.cpp)
     target_include_directories(cp_qpow_avx2 PRIVATE
         ${CMAKE_SOURCE_DIR}/src/qpow/include
@@ -278,10 +301,13 @@ else()
 endif()
 
 if(CP_ENABLE_CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    list(APPEND CP_SOURCES
+    # The executable has the loader (src/common/cp_cuda_loader.cpp), the library the CUDA code.
+    list(APPEND CP_SOURCES src/common/cp_cuda_loader.cpp)
+    set(CP_CUDA_BACKEND_SOURCES
+        src/cuda/cp_cuda_backend.cpp
         src/cuda/cp_gpu.cu
         src/cuda/cp_cutlass_gemm.cu
+        src/cuda/cp_turing_scan.cu
         src/cuda/cp_cuda_worker.cpp
         src/qpow/cuda/cp_qpow_cuda.cu
     )
@@ -297,10 +323,138 @@ if(CP_ENABLE_CUDA)
     else()
         add_compile_definitions(CP_ENABLE_CUBLAS=0)
     endif()
-    if(CP_CUDA_ARCH)
-        set(CMAKE_CUDA_ARCHITECTURES ${CP_CUDA_ARCH})
-    else()
-        set(CMAKE_CUDA_ARCHITECTURES native)
+    if(CP_CUDA_BACKEND)
+        find_package(CUDAToolkit REQUIRED)
+        set(_cp_requested "${CP_CUDA_ARCH}")
+        if(NOT _cp_requested OR _cp_requested STREQUAL "native")
+            set(_cp_requested "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+            if(NOT _cp_requested)
+                set(_cp_requested native)
+            endif()
+        endif()
+        set(_cp_archs "")
+        foreach(_cp_a IN LISTS _cp_requested)
+            # CUDA 13 dropped Maxwell, Pascal and Volta; use the CUDA 12 library for them.
+            if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0 AND
+               _cp_a MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 75)
+                message(STATUS "Leaving ${_cp_a} out of the CUDA ${CUDAToolkit_VERSION_MAJOR} backend")
+            elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0 AND
+                   CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8 AND
+                   _cp_a MATCHES "^120(-real|-virtual)?$")
+                # The driver can JIT Ada PTX for GeForce Blackwell. An explicit SASS-only
+                # request, however, needs a compiler that actually emits sm_120.
+                if(_cp_a STREQUAL "120-real" AND CP_CUDA_ARCH AND
+                   NOT CP_CUDA_ARCH STREQUAL "native" AND NOT "120-virtual" IN_LIST _cp_requested AND
+                   NOT "120" IN_LIST _cp_requested)
+                    message(FATAL_ERROR "Native sm_120 needs CUDA Toolkit 12.8 or later. "
+                        "Use CP_CUDA_ARCH=120 to allow PTX on RTX 50.")
+                endif()
+                list(APPEND _cp_archs 89-virtual)
+                message(STATUS "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: using compute_89 PTX for ${_cp_a}")
+            else()
+                list(APPEND _cp_archs "${_cp_a}")
+            endif()
+        endforeach()
+        if(NOT _cp_archs)
+            message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports none of ${_cp_requested}. "
+                "Use CUDA Toolkit 12.x for targets below sm_75.")
+        endif()
+        list(REMOVE_DUPLICATES _cp_archs)
+        set(CMAKE_CUDA_ARCHITECTURES "${_cp_archs}")
+        # Record the machine code and PTX targets in the library for the loader.
+        set(_cp_sass_archs)
+        set(_cp_ptx_archs)
+        foreach(_cp_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+            if(NOT _cp_a MATCHES "^([0-9]+[a-z]?)(-real|-virtual)?$")
+                set(_cp_sass_archs)
+                set(_cp_ptx_archs)
+                break()
+            endif()
+            if(NOT CMAKE_MATCH_2 STREQUAL "-virtual")
+                list(APPEND _cp_sass_archs ${CMAKE_MATCH_1})
+            endif()
+            if(NOT CMAKE_MATCH_2 STREQUAL "-real")
+                list(APPEND _cp_ptx_archs ${CMAKE_MATCH_1})
+            endif()
+        endforeach()
+        string(REPLACE ";" "," _cp_sass_archs "${_cp_sass_archs}")
+        string(REPLACE ";" "," _cp_ptx_archs "${_cp_ptx_archs}")
+        set(CP_CUDA_BACKEND_NAME cppminer_cuda${CUDAToolkit_VERSION_MAJOR})
+
+        # cppminer_cuda<major>.dll / libcppminer_cuda<major>.so, next to cppminer. The static CUDA
+        # runtime runs on any driver of its CUDA major version or newer, with no cudart to ship.
+        function(cp_add_cuda_backend)
+            add_library(${CP_CUDA_BACKEND_NAME} MODULE ${CP_CUDA_BACKEND_SOURCES})
+            target_include_directories(${CP_CUDA_BACKEND_NAME} PRIVATE ${CP_INCLUDE_DIRS})
+            target_compile_definitions(${CP_CUDA_BACKEND_NAME} PRIVATE CP_CUDA_BACKEND_DLL=1)
+            set(_integer_archs ${_cp_archs})
+            list(FILTER _integer_archs EXCLUDE REGEX "^([0-6][0-9]|7[0-4])(-real|-virtual)?$")
+            if(_integer_archs AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+               CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)
+                add_library(cp_fp8_integer OBJECT src/cuda/cp_fp8_integer.cu)
+                set_target_properties(cp_fp8_integer PROPERTIES CUDA_ARCHITECTURES "${_integer_archs}"
+                    POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden)
+                target_include_directories(cp_fp8_integer PRIVATE ${CMAKE_SOURCE_DIR}/include)
+                target_sources(${CP_CUDA_BACKEND_NAME} PRIVATE $<TARGET_OBJECTS:cp_fp8_integer>)
+                target_compile_definitions(${CP_CUDA_BACKEND_NAME} PRIVATE CP_FP8_INTEGER=1)
+                if(BUILD_TESTING)
+                    add_executable(cp_fp8_integer_test tests/cp_fp8_integer_test.cpp $<TARGET_OBJECTS:cp_fp8_integer>)
+                    target_include_directories(cp_fp8_integer_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+                    target_link_libraries(cp_fp8_integer_test PRIVATE CUDA::cudart_static)
+                    add_test(NAME cp_fp8_integer COMMAND cp_fp8_integer_test)
+                    set_tests_properties(cp_fp8_integer PROPERTIES SKIP_RETURN_CODE 77)
+                endif()
+            endif()
+            # The FP8 warp MMA and INT8 transposed byte gather require sm_120a.
+            # Put them in separate images so the FP8 test links only its own kernel.
+            if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+               CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
+               ";${_cp_archs};" MATCHES ";(120[af]?(-real|-virtual)?|all(-major)?|native);")
+                add_library(cp_fp8_sm120 OBJECT src/cuda/cp_fp8_scan.cu)
+                set_target_properties(cp_fp8_sm120 PROPERTIES
+                    CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden)
+                target_compile_options(cp_fp8_sm120 PRIVATE "--generate-code=arch=compute_120a,code=sm_120a")
+                target_include_directories(cp_fp8_sm120 PRIVATE ${CMAKE_SOURCE_DIR}/include)
+                target_sources(${CP_CUDA_BACKEND_NAME} PRIVATE $<TARGET_OBJECTS:cp_fp8_sm120>)
+                target_compile_definitions(${CP_CUDA_BACKEND_NAME} PRIVATE CP_FP8_SM120=1)
+                if(BUILD_TESTING)
+                    add_executable(cp_fp8_cuda_scan_test tests/cp_fp8_cuda_scan_test.cpp
+                        $<TARGET_OBJECTS:cp_fp8_sm120>)
+                    target_include_directories(cp_fp8_cuda_scan_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+                    target_link_libraries(cp_fp8_cuda_scan_test PRIVATE CUDA::cudart_static)
+                    add_test(NAME cp_fp8_cuda_scan COMMAND cp_fp8_cuda_scan_test)
+                    set_tests_properties(cp_fp8_cuda_scan PROPERTIES SKIP_RETURN_CODE 77)
+                endif()
+
+                add_library(cp_onchip_sm120 OBJECT src/cuda/cp_onchip_sm120.cu)
+                set_target_properties(cp_onchip_sm120 PROPERTIES
+                    CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden)
+                target_compile_options(cp_onchip_sm120 PRIVATE "--generate-code=arch=compute_120a,code=sm_120a")
+                target_compile_definitions(cp_onchip_sm120 PRIVATE CPPMINER_ONCHIP_NATIVE_IMAGE=1 CP_CUDA_BACKEND_DLL=1)
+                target_include_directories(cp_onchip_sm120 PRIVATE ${CP_INCLUDE_DIRS})
+                target_sources(${CP_CUDA_BACKEND_NAME} PRIVATE $<TARGET_OBJECTS:cp_onchip_sm120>)
+                target_compile_definitions(${CP_CUDA_BACKEND_NAME} PRIVATE CPPMINER_ONCHIP_SM120=1)
+            endif()
+            # Only on the C++ file: nvcc would split a -D value at its commas.
+            set_source_files_properties(src/cuda/cp_cuda_backend.cpp PROPERTIES COMPILE_DEFINITIONS
+                "CP_CUDA_SASS_ARCHS=\"${_cp_sass_archs}\";CP_CUDA_PTX_ARCHS=\"${_cp_ptx_archs}\"")
+            target_link_libraries(${CP_CUDA_BACKEND_NAME} PRIVATE CUDA::cudart_static)
+            if(CP_ENABLE_CUBLAS)
+                target_link_libraries(${CP_CUDA_BACKEND_NAME} PRIVATE CUDA::cublas)
+            endif()
+            # Only cp_cuda_backend_open is exported.
+            set_target_properties(${CP_CUDA_BACKEND_NAME} PROPERTIES
+                CXX_VISIBILITY_PRESET hidden
+                CUDA_VISIBILITY_PRESET hidden
+                VISIBILITY_INLINES_HIDDEN ON)
+            message(STATUS "CUDA backend library ${CP_CUDA_BACKEND_NAME} (CUDA ${CMAKE_CUDA_COMPILER_VERSION}): "
+                "machine code for ${_cp_sass_archs}, PTX for ${_cp_ptx_archs}")
+        endfunction()
+
+        if(CP_CUDA_BACKEND_ONLY)
+            cp_add_cuda_backend()
+            return()
+        endif()
     endif()
 else()
     add_compile_definitions(CP_ENABLE_CUDA=0 CP_ENABLE_CUBLAS=0)
@@ -569,9 +723,10 @@ if(CP_ENABLE_INTEL_NPU)
 endif()
 
 if(CP_ENABLE_CUDA)
-    target_link_libraries(cppminer PRIVATE CUDA::cudart)
-    if(CP_ENABLE_CUBLAS)
-        target_link_libraries(cppminer PRIVATE CUDA::cublas)
+    target_link_libraries(cppminer PRIVATE ${CMAKE_DL_LIBS})
+    if(CP_CUDA_BACKEND)
+        cp_add_cuda_backend()
+        add_dependencies(cppminer ${CP_CUDA_BACKEND_NAME})
     endif()
 endif()
 
@@ -765,7 +920,7 @@ if(_cp_link_proof_ffi)
     # with the C BLAKE3 implementation used by the miner on ELF linkers.
     target_link_libraries(cppminer PRIVATE ${_cp_proof_lib})
     if(WIN32)
-        target_link_libraries(cppminer PRIVATE userenv ws2_32 bcrypt ntdll advapi32)
+        target_link_libraries(cppminer PRIVATE userenv ws2_32 bcrypt ntdll advapi32 synchronization)
     elseif(APPLE)
         target_link_libraries(cppminer PRIVATE
             pthread dl m
@@ -777,6 +932,90 @@ if(_cp_link_proof_ffi)
         target_link_libraries(cppminer PRIVATE dl log unwind m)
     else()
         target_link_libraries(cppminer PRIVATE pthread dl m)
+    endif()
+endif()
+
+if((CP_ENABLE_CUDA OR CP_ENABLE_OPENCL OR CP_ENABLE_ONEDNN OR CP_ENABLE_CPU) AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    find_package(Git QUIET)
+    set(_fp8_default OFF)
+    if(CP_PROOF_FFI AND CARGO_EXECUTABLE AND Python3_Interpreter_FOUND AND Git_FOUND)
+        set(_fp8_default ON)
+    endif()
+    option(CP_ENABLE_PEARL_FP8 "Build the dense V4 miner (CUDA, OpenCL or CPU scan) and pinned Rust verifier" ${_fp8_default})
+    if(CP_ENABLE_PEARL_FP8)
+        if(NOT CARGO_EXECUTABLE OR NOT Python3_Interpreter_FOUND OR NOT Git_FOUND)
+            message(FATAL_ERROR "CP_ENABLE_PEARL_FP8 requires Cargo, Python 3.10+ and Git")
+        endif()
+        include(cmake/pearl_fp8.cmake)
+        # Pearl V4 FP8 scan on the CPU: exact B200 GEMM (src/pearl_fp8/cpu)
+        # (C++20, OpenMP; AVX code only in its kernel file, gated by CPUID at run time).
+        if(CP_ENABLE_CPU)
+            add_library(cp_fp8_cpu_gemm STATIC
+                src/pearl_fp8/cpu/b200_gemm.cpp
+                src/pearl_fp8/cpu/b200_reference.cpp
+                src/pearl_fp8/cpu/b200_kernel_avx2.cpp)
+            target_compile_features(cp_fp8_cpu_gemm PRIVATE cxx_std_20)
+            target_include_directories(cp_fp8_cpu_gemm PUBLIC ${CMAKE_SOURCE_DIR}/src/pearl_fp8)
+            find_package(OpenMP QUIET)
+            if(OpenMP_CXX_FOUND)
+                target_link_libraries(cp_fp8_cpu_gemm PUBLIC OpenMP::OpenMP_CXX)
+            endif()
+            if(MSVC)
+                target_compile_options(cp_fp8_cpu_gemm PRIVATE /EHsc)
+                if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+                    set_source_files_properties(src/pearl_fp8/cpu/b200_kernel_avx2.cpp
+                        PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+                endif()
+            endif()
+            # pearl_fp8_ref.cpp: the V4 tile fold.
+            target_sources(cppminer PRIVATE src/pearl_fp8/cp_fp8_cpu.cpp src/pearl_fp8/pearl_fp8_ref.cpp)
+            set_source_files_properties(src/pearl_fp8/cp_fp8_cpu.cpp PROPERTIES
+                COMPILE_DEFINITIONS "${CP_BLAKE3_NAMESPACE_DEFINITIONS}")
+            target_compile_definitions(cppminer PRIVATE CP_ENABLE_FP8_CPU=1)
+            target_link_libraries(cppminer PRIVATE cp_fp8_cpu_gemm)
+            if(BUILD_TESTING)
+                add_executable(cp_fp8_cpu_test tests/cp_fp8_cpu_test.cpp src/pearl_fp8/cp_fp8_cpu.cpp
+                    src/pearl_fp8/pearl_fp8_ref.cpp ${CP_BLAKE3_SOURCES})
+                target_include_directories(cp_fp8_cpu_test PRIVATE ${CP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/include
+                    ${CMAKE_SOURCE_DIR}/tests)
+                target_compile_definitions(cp_fp8_cpu_test PRIVATE BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2
+                    BLAKE3_NO_AVX512 ${CP_BLAKE3_NAMESPACE_DEFINITIONS})
+                target_link_libraries(cp_fp8_cpu_test PRIVATE cp_fp8_cpu_gemm)
+                if(MSVC)
+                    target_compile_options(cp_fp8_cpu_test PRIVATE /openmp)
+                endif()
+                add_test(NAME cp_fp8_cpu COMMAND cp_fp8_cpu_test)
+            endif()
+        endif()
+        # Pearl V4 FP8 scan on OpenCL GPUs (exact B200 emulation, XMX on Intel Arc).
+        if(CP_ENABLE_OPENCL OR CP_ENABLE_ONEDNN)
+            target_sources(cppminer PRIVATE src/opencl/cp_fp8_ocl.cpp)
+            target_compile_definitions(cppminer PRIVATE CP_ENABLE_FP8_OCL=1)
+            add_custom_command(TARGET cppminer POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cppminer>/kernels"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_b200.cl"
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_b200_xmx.cl"
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_v4prep.cl"
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_fixq.cl"
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_fixq_sg8.cl"
+                    "${CMAKE_SOURCE_DIR}/src/opencl/kernels/cp_fp8_fqpack.cl"
+                    "$<TARGET_FILE_DIR:cppminer>/kernels"
+                COMMENT "Copy FP8 OpenCL kernels next to cppminer")
+            if(BUILD_TESTING)
+                add_executable(cp_fp8_ocl_test tests/cp_fp8_ocl_test.cpp src/pearl_fp8/pearl_fp8_ref.cpp
+                    src/opencl/cp_fp8_ocl.cpp src/opencl/opencl_context.cpp ${CP_BLAKE3_SOURCES})
+                target_include_directories(cp_fp8_ocl_test PRIVATE ${CP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/include
+                    ${CMAKE_SOURCE_DIR}/src/pearl_fp8 ${CMAKE_SOURCE_DIR}/src/opencl ${CMAKE_SOURCE_DIR}/tests)
+                target_compile_definitions(cp_fp8_ocl_test PRIVATE BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2
+                    BLAKE3_NO_AVX512 ${CP_BLAKE3_NAMESPACE_DEFINITIONS})
+                target_link_libraries(cp_fp8_ocl_test PRIVATE OpenCL::OpenCL)
+                add_test(NAME cp_fp8_ocl COMMAND cp_fp8_ocl_test)
+                set_tests_properties(cp_fp8_ocl PROPERTIES SKIP_RETURN_CODE 77
+                    ENVIRONMENT "CP_FP8_KERNEL_DIR=${CMAKE_SOURCE_DIR}/src/opencl/kernels")
+            endif()
+        endif()
     endif()
 endif()
 
@@ -885,9 +1124,9 @@ if(CP_ENABLE_WGPU)
                 COMMENT "Copy libcp_quantus_wgpu_ffi.dylib next to cppminer")
         else()
             target_link_libraries(cppminer PRIVATE ${_cp_wgpu_so})
-            set_target_properties(cppminer PROPERTIES
-                BUILD_RPATH "${CP_WGPU_FFI_DIR}/target/${_cp_cargo_profile}"
-                INSTALL_RPATH "\$ORIGIN")
+            set_property(TARGET cppminer APPEND PROPERTY BUILD_RPATH
+                "${CP_WGPU_FFI_DIR}/target/${_cp_cargo_profile}")
+            set_target_properties(cppminer PROPERTIES INSTALL_RPATH "\$ORIGIN")
             if(NOT _cp_link_proof_ffi)
                 target_link_libraries(cppminer PRIVATE pthread dl m)
             endif()

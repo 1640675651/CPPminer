@@ -11,6 +11,8 @@ extern "C" {
 
 void cp_mine_init_host_buffers(void);
 void cp_mine_free_host_buffers(void);
+/* Automatic 8x20 may use 8x8 for a job with an easier share target. */
+void cp_mine_allow_8x8_fallback(int on);
 
 /* After a job finishes (end_job drained), last share outcome from the proof queue. */
 int cp_mine_last_share_outcome(void);

@@ -15,12 +15,12 @@
 #define D_B3_ROOT        (1u << 3)
 #define D_B3_KEYED       (1u << 4)
 
-__device__ __constant__ uint32_t D_B3_IV[8] = {
+static __device__ __constant__ uint32_t D_B3_IV[8] = {
     0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
     0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
 };
 
-__device__ __constant__ uint8_t D_B3_MSG_SCHEDULE[7][16] = {
+static __device__ __constant__ uint8_t D_B3_MSG_SCHEDULE[7][16] = {
     {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
     {2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8},
     {3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1},
@@ -203,18 +203,22 @@ __device__ __forceinline__ void d_b3_key_words(const uint8_t key[32], uint32_t k
     for(int i=0;i<8;i++) kw[i]=d_b3_load32(key + 4*i);
 }
 
+template<bool Fill64 = false>
 __device__ __forceinline__ uint8_t d_b3_mat_padded_byte(
-    const uint8_t* mat, size_t mat_off, size_t raw_len, int pos)
+    const uint8_t* mat, size_t mat_off, size_t raw_len, int pos, size_t fill_end)
 {
     size_t gi = mat_off + (size_t)pos;
-    return (gi < raw_len) ? mat[gi] : (uint8_t)0;
+    if(Fill64)
+        return gi < fill_end ? 64 : (gi < raw_len ? mat[gi - fill_end] : 0);
+    return gi < raw_len ? mat[gi] : 0;
 }
 
 /* Keyed chunk CV from matrix bytes; zero-pads past raw_len (no 1 KiB thread-local copy). */
+template<bool Fill64 = false>
 __device__ __forceinline__ void d_b3_keyed_chunk_cv_glob(
     const uint8_t key[32], uint64_t chunk_idx,
     const uint8_t* mat, size_t mat_off, size_t raw_len, int chunk_len,
-    uint8_t cv_out[32])
+    uint8_t cv_out[32], size_t fill_end = 0)
 {
     uint32_t kw[8];
     d_b3_key_words(key, kw);
@@ -225,7 +229,7 @@ __device__ __forceinline__ void d_b3_keyed_chunk_cv_glob(
     while(chunk_len - pos > D_B3_BLOCK){
         uint8_t block[D_B3_BLOCK];
         for(int i = 0; i < D_B3_BLOCK; i++)
-            block[i] = d_b3_mat_padded_byte(mat, mat_off, raw_len, pos + i);
+            block[i] = d_b3_mat_padded_byte<Fill64>(mat, mat_off, raw_len, pos + i, fill_end);
         uint8_t fl = (uint8_t)(D_B3_KEYED | (blocks_compressed == 0 ? D_B3_CHUNK_START : 0));
         d_b3_compress_in_place(cv, block, D_B3_BLOCK, chunk_idx, fl);
         blocks_compressed++;
@@ -233,7 +237,7 @@ __device__ __forceinline__ void d_b3_keyed_chunk_cv_glob(
     }
     uint8_t tail[D_B3_BLOCK];
     for(int i = 0; i < D_B3_BLOCK; i++)
-        tail[i] = d_b3_mat_padded_byte(mat, mat_off, raw_len, pos + i);
+        tail[i] = d_b3_mat_padded_byte<Fill64>(mat, mat_off, raw_len, pos + i, fill_end);
     d_b3_compress_in_place(cv, tail, (uint8_t)(chunk_len - pos), chunk_idx,
                            (uint8_t)(D_B3_KEYED | D_B3_CHUNK_END |
                                      (blocks_compressed == 0 ? D_B3_CHUNK_START : 0)));

@@ -1,5 +1,6 @@
 #include "cp_mine.h"
 #include "cp_config.h"
+#include "cp_cutlass.h"
 #include "cp_fee.h"
 #include "cp_job_ctrl.h"
 #include "cp_noise.h"
@@ -15,6 +16,12 @@
 #include <string.h>
 
 static CpShareQueue *g_share_queue = NULL;
+static bool g_allow_8x8_fallback = false;
+
+void cp_mine_allow_8x8_fallback(int on)
+{
+    g_allow_8x8_fallback = on != 0;
+}
 
 void cp_mine_init_host_buffers(void)
 {
@@ -71,6 +78,21 @@ int cp_mine_last_share_outcome(void)
 
 int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char *target_hex,
                 const uint32_t pool_tgt[8], uint32_t cert_version, int sock, int *msg_id) {
+    bool using_8x8 = false;
+    if (pearl_onchip_8x20()) {
+        uint32_t scaled[8];
+        memcpy(scaled, pool_tgt, sizeof(scaled));
+        if (!cp_scale_target_le(scaled, cp_jackpot_scale_factor())) {
+            if (!g_allow_8x8_fallback || g_m_active % 256 || g_n_active % 256) {
+                fprintf(stderr, "[pearl] 8x20 scaled share target exceeds the V3 verifier's 256-bit limit\n");
+                return CP_JOB_ERROR;
+            }
+            printf("[pearl] using 8x8 on-chip tiles for this job's share target\n");
+            cp_worker_set_cuda_mma(CP_CUDA_MMA_ONCHIP);
+            pearl_set_onchip_8x20(0);
+            using_8x8 = true;
+        }
+    }
     int rc = CP_JOB_NONE;
     char job_key[320];
     char hdr_prefix[20];
@@ -253,7 +275,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             }
         } else if (log_gen) {
             if (cp_worker_worker_handles_matrix_prep()) {
-                printf("[gen] nonce=%llu: zero-B random A + A-noise (%s)...\n",
+                printf("[gen] nonce=%llu: preparing A signal and noise (%s)...\n",
                        (unsigned long long)nonce, cp_worker_backend_name());
             } else {
                 printf("[gen] nonce=%llu: device matrix gen + noise...\n",
@@ -429,6 +451,10 @@ job_done:
     }
     free(h_A_scan);
     free(h_B_scan);
+    if (using_8x8) {
+        cp_worker_set_cuda_mma(CP_CUDA_MMA_ONCHIP_8X20);
+        pearl_set_onchip_8x20(1);
+    }
     /* A failure caused by the cancellation itself is not a backend error. */
     if (cp_job_should_cancel() && rc != CP_JOB_FEE_SWITCH) rc = CP_JOB_CANCELLED;
     cp_job_mine_end();

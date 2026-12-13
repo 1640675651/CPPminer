@@ -35,7 +35,7 @@ Rates are printed as TMAC/s when ≥ 10¹² MAC/s (`cp_pp_fmt_mac_rate`).
 
 ### Progress (in-scan)
 
-Printed about every 2s during a matrix scan (interruptible wait; does not stall the mine loop after scan ends).
+Printed about every 2 seconds during a matrix scan. CUDA INT8 checks the interval after each row batch and reports while the scan has work remaining.
 
 - **Numerator:** tiles completed so far in this attempt  
 - **Denominator:** `now − scan_t0`  
@@ -131,6 +131,26 @@ job_t0
 
 ---
 
+## Pearl FP8 (`--algo pearl_fp8`)
+
+FP8 counts MACs the same way with its own tile: 16 × 16 × K (K = 1024 on OpenCL, CPU and
+CUDA emulation, 4096 native), so one tile is 262 144 MACs at K = 1024. The job loop is
+`src/common/cp_fp8_mine.cpp`, the same for every FP8 backend.
+
+| Log line | Formula | When |
+|----------|---------|------|
+| `[fp8] plain_proof progress nonce=… tiles=done/total (p%) X TMAC/s (t s)` | tiles of the scan windows returned so far / their scan time | Every 2 s while one attempt runs longer than 2 s (a helper thread); before the scan starts it reads `preparing operands` |
+| `[fp8] attempt timing: nonce=… prep=…s scan=…s X TMAC/s` | tiles / scan time | After an attempt, at most every 5 s |
+| `[fp8] attempt timing (avg of N): prep=…s scan=…s X TMAC/s` | Same, summed over the N attempts since the previous line | Instead of the line above when several attempts finished in those 5 s (a GPU attempt takes tens of ms) |
+| `[fp8] attempts=… (…/s) X TMAC/s (cumulative avg, prep included)` | tiles of the job / (now − first attempt of the job) | With the attempt timing line |
+
+`prep` is the host commitment plus GPU operand preparation. A scan window is at most 2^20
+tiles (the default attempt is one window), so progress advances per window; on Intel Arc (OpenCL) the
+first window also runs the whole GEMM. `CP_FP8_TIMING=1` adds a line per attempt with the
+host commitment, GPU preparation and scan-and-replay times, and per-kernel times on OpenCL.
+
+---
+
 ## Code map
 
 | Piece | Location |
@@ -141,4 +161,5 @@ job_t0
 | OpenCL progress + attempt timing | `src/opencl/cp_opencl_worker.cpp` |
 | CPU progress + attempt timing | `src/cpu/cp_cpu_worker.cpp` |
 | CUDA progress + attempt timing | `src/cuda/cp_gpu.cu` |
+| Pearl FP8 progress, attempt timing and job rate | `src/common/cp_fp8_mine.cpp` |
 | Tile size constants | `include/cp_config.h` |

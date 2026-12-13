@@ -683,6 +683,16 @@ extern "C" void cp_worker_set_cutlass_fused(int on)
 #endif
 }
 
+extern "C" void cp_worker_set_cuda_mma(int mode)
+{
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+    if(cp_worker_backend_id() == CP_BACKEND_CUDA)
+        cp_cuda_worker_set_cuda_mma(mode);
+#else
+    (void)mode;
+#endif
+}
+
 extern "C" void cp_worker_set_onednn_fused_jackpot(int on)
 {
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
@@ -764,7 +774,8 @@ extern "C" int cp_worker_worker_handles_matrix_prep(void)
 #endif
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
     if(cp_worker_backend_id() == CP_BACKEND_CUDA)
-        return cp_cuda_worker_handles_matrix_prep();
+        /* --cpu-gen passes host-built noisy operands to the CUDA worker. */
+        return !g_cpu_matrix_gen && cp_cuda_worker_handles_matrix_prep();
 #endif
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL)
@@ -874,6 +885,7 @@ extern "C" int cp_worker_default_tile_layout(void)
 
 extern "C" int cp_worker_proof_tile_layout(void)
 {
+    if(g_cutlass_fused && pearl_onchip_8x20()) return CP_TILE_LAYOUT_ONCHIP_8X20;
     return g_cutlass_fused ? CP_TILE_LAYOUT_CUTLASS : cp_worker_default_tile_layout();
 }
 
@@ -1018,6 +1030,10 @@ extern "C" int cp_worker_supports_share_witness(void)
 
 extern "C" int cp_worker_proof_rows(int m)
 {
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+    if(cp_worker_backend_id() == CP_BACKEND_CUDA)
+        return cp_gpu_proof_rows(m);
+#endif
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL)
         return cp_opencl_worker_proof_rows(m);

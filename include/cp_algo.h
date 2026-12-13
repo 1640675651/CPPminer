@@ -9,10 +9,11 @@ extern "C" {
 
 typedef enum {
     CP_ALGO_PEARL   = 0,
-    CP_ALGO_QUANTUS = 1
+    CP_ALGO_QUANTUS = 1,
+    CP_ALGO_PEARL_FP8 = 2
 } CpAlgoId;
 
-/* Parse "pearl" / "quantus". Returns 0 on ok, -1 on unknown. */
+/* Returns 0 on success, -1 on an unknown algorithm. */
 int cp_algo_parse(const char* name, CpAlgoId* out);
 
 const char* cp_algo_name(CpAlgoId algo);

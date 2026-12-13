@@ -8,7 +8,11 @@ Options that take a value accept `--opt VALUE` or `--opt=VALUE`. An unknown opti
 
 | Flag | Description |
 |------|-------------|
-| `--algo` | `pearl` (default) or `quantus` (`qpow` / `qpow-poseidon2` aliases). Quantus: `cpu` / `cuda` / `wgpu` / `opencl`; Pearl: `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu`. `--pool` required for Quantus unless `--mock` |
+| `--algo` | `pearl` (default), `pearl_fp8`, or `quantus` (`qpow` / `qpow-poseidon2` aliases). Quantus: `cpu` / `cuda` / `wgpu` / `opencl`; Pearl: `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu`; Pearl FP8: `cpu` / `cuda` / `opencl` ([pearl_fp8.md](pearl_fp8.md)). `--pool` required for Quantus unless `--mock` |
+| `--gateway` | `tcp://host:port` for Pearl V4 miner RPC. Use `--mock` for an offline job. |
+| `--fp8-integer` | Pearl FP8 on CUDA: use exact INT8 tensor-core emulation (automatic on RTX 20/30) |
+| `--fp8-k K` | Pearl FP8 inner dimension, multiple of 32 (default 1024 for emulation, OpenCL and CPU; 4096 native) |
+| `--fp8-signal MODE` | Pearl FP8 signal: `poshalf` (default, +1 on opposite K halves) or `zero` |
 | `--backend` | `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu` (alias `npu`) (must be compiled in; must be valid for `--algo`).
 | `--pool` | `stratum+tcp://host:port` (required for `--algo quantus` unless `--mock`) |
 | `--wallet` | Wallet address (required unless `--mock`) |
@@ -17,23 +21,26 @@ Options that take a value accept `--opt VALUE` or `--opt=VALUE`. An unknown opti
 | `--threads N` | CPU backend OpenMP threads, Pearl and Quantus. Default: all CPUs the process may use (respects `taskset` / cpusets); `OMP_NUM_THREADS` overrides the default. Pearl threads are pinned physical cores first, then SMT siblings, so N up to the core count gives one thread per core. Set `OMP_PLACES` / `OMP_PROC_BIND` to let the OpenMP runtime place threads instead, `CP_CPU_AFFINITY=0` to disable pinning |
 | `--devices` | Mine on which device id (`--list-devices`). Multi-GPU pearl mining is not supported yet, you can use one process per GPU. |
 | `--list-devices` | List devices for the selected backend and exit |
-| `--m N`, `--n N` | Matrix rows / columns in units of 1024 (default 128 = 131072; each ≤ 256, `m*n` ≤ 128×128) |
+| `--m N`, `--n N` | Actual Pearl rows / columns. Each is at most 262144 and their product is at most 17179869184. The common default is 131072 x 131072. CUDA INT8 uses the measured preferences in [cuda.md](cuda.md#cuda-int8-matrix-defaults), and Pearl FP8 selects a device-aligned width. Scripts from v1.1 and earlier gave units of 1024: multiply those values by 1024. |
 | `--cpu-gen` | Host matrix prep on GPU paths (OpenCL ~1 GiB VRAM; CUDA debug) |
 | `--api-port N` | Serve a read-only HTTP stats API on `127.0.0.1:N`: `/summary` (JSON: hashrate over 10 s / 60 s / 15 min, shares, devices with PCI addresses) and `/hiveos`. See [docs/api.md](api.md) |
 | `--api-bind ADDR` | API listen address (default `127.0.0.1`; `0.0.0.0` for all interfaces) |
+| `--verbose` | Show CUDA Pearl INT8 preparation timings for each attempt |
 | `--cutlass-fused` | CUDA: fused CUTLASS GEMM + jackpot (**default**) |
 | `--cublas-period` | CUDA debug: cuBLAS period GEMM (only if built with `CP_ENABLE_CUBLAS`) |
 | `--no-cutlass-fused` | CUDA debug: non-CUTLASS period path |
+| `--cuda-mma MODE` | CUDA Pearl INT8 scan: automatic on-chip noise when supported; `packed` for the materialized scan; `onchip`, `onchip-8x20`, `onchip-portable` to force one ([cuda.md](cuda.md#on-chip-int8-scan)) |
+| `--cuda-runtime R` | CUDA backend library: `auto` (default: the newest `cppminer_cudaN` the driver and every GPU can run), `12` or `13`; env `CP_CUDA_RUNTIME` sets the same. See [CUDA runtime](cuda.md#cuda-runtime) |
 | `--batch-size N` | Launch batch. Pearl: col/macro panel size (default 1024; backend may remap). Quantus: **nonces per launch** (wgpu default 1000000; CUDA/OpenCL default automatic, about 100 ms per launch). Aliases: `--period-batch`, `--col-period-batch` |
 | `--period-batch N` | Alias for `--batch-size` |
 | `--col-period-batch N` | Alias for `--batch-size` |
 | `--row-period-batch N` | CUDA: row-period batch (default 32, max 1024); oneDNN, Hexagon, Intel NPU: see below |
 | `--max-nonce N` | Stop after N attempts per job |
-| `--dry-run` | Build proof without submitting; saves `pp_header.bin` / `pp_proof.b64` next to the executable (a normal run writes nothing to disk) |
+| `--dry-run` | Build proof without submitting; Pearl saves `pp_header.bin` / `pp_proof.b64` next to the executable (a normal run writes nothing to disk). Pearl FP8 verifies a V4 share locally and exits. |
 | `--verify` | In-process zk-pow jackpot verify before submit (needs vendored `zk-pow`) |
 | `--mock` / `-mock` | Offline: fixed job, mine until first share, verify, exit (implies dry-run). Pearl: zk-pow verify; Quantus: Poseidon2 `hash < target` |
 | `--mock-diff D` | Mock difficulty (higher = longer). Defaults: Pearl **44** (unscaled target 2^(256-D)); Quantus **1000000** (`U512::MAX / D`). `--mock-diff` overrides for either. |
-| `--cert-version N` | Force certificate / noise-seed version: `1`/`2` = legacy, `3` = salted (V3). Default **3**. Without this flag, pool `mining.notify` `cert_version` wins when present (1–3); otherwise default 3 |
+| `--cert-version N` | Force certificate / noise-seed version: `1`/`2` = legacy, `3` = salted (V3). Default **3**. Without this flag, pool `mining.notify` `cert_version` wins when present (1–3); otherwise default 3. Pearl FP8 uses version 4. |
 | `--prepack MODE` | CPU: `fused` (default), `reuse`, or `separate` matrix prepack |
 | `--simd ISA` | CPU: `auto` (default), `hybrid`, `avx512vnni`, `avxvnni-int8` (signed `vpdpbssd`, no u8s8 offset work; 64-bit MSVC/Linux builds, preferred by `auto` over `avxvnni`), `avxvnni`, `avx512` (base AVX512F+BW, `avx512bw` alias), `avx2`, `ssse3` (`sse` alias), `i8mm`, `dotprod`, `neon`, `scalar`. Quantus: `hybrid` runs one scalar and one AVX2 Poseidon2 worker per physical core (SMT siblings); `auto` is the best available mode (currently `hybrid`; may select a wider kernel such as AVX-512 in the future); `avx2` forces AVX2 on every thread; any other value runs scalar. Pearl: `hybrid` is the same as `auto` |
 | `--simd-test` | Compare every available CPU SIMD kernel against scalar and exit (Quantus: AVX2 Poseidon2 field ops and hash parity vs scalar) |

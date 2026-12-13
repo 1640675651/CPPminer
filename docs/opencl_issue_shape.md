@@ -94,14 +94,14 @@ cvec += avec * bscalar    // mad(float4, float, float4)
 
 ```bash
 # default auto (on Intel without DPI â†?cpm float)
-./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8 --n 8 --batch-size 32
+./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8192 --n 8192 --batch-size 32
 
 # force cpm (same nest as beignet-fix scalar)
-./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8 --n 8 --batch-size 32 \
+./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8192 --n 8192 --batch-size 32 \
   --ocl-issue broadcast
 
 # force packed dots
-./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8 --n 8 --batch-size 32 \
+./cppminer --backend opencl --mock --cpu-gen --ocl-tile 4x8 --m 8192 --n 8192 --batch-size 32 \
   --ocl-issue packed
 ```
 

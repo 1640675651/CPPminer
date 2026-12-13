@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### New features
+- Pearl V4 FP8 mining now uses exact integer tensor-core emulation on RTX 20/30 with K=1024. Native RTX 50 keeps K=4096.
+- CUDA Pearl INT8 defaults to on-chip noise when supported. Use `--cuda-mma packed` for the previous materialized scan.
+- `--m` and `--n` now take raw Pearl matrix dimensions. Multiply old explicit values by 1024 when migrating scripts. Omitted dimensions use the backend preference or common default.
+- Pearl uses INT8 tensor cores on GeForce RTX 20 through RTX 50 and retains the DP4A kernel on GTX 10. The CUDA 12 and 13 backends can ship together. GTX 10 uses the CUDA 12 backend.
+- Pearl V4 FP8 on Intel Arc (`--algo pearl_fp8 --backend opencl`): exact XMX GEMM with certificates, K=1024. Attempts too large for one cell buffer run in row bands instead of a slower kernel.
+- Pearl V4 FP8 on Intel GPUs without XMX (UHD / Iris Xe): the same exact GEMM with dp4a (UHD 770: 0.15 TMAC/s, 61x the scalar kernel).
+- Pearl V4 FP8 on the CPU (`--backend cpu`): exact AVX-VNNI FP8 emulation.
+- Pearl V4 FP8 logs the hashrate like INT8: in-attempt progress every 2 s for long attempts, attempt timing and the cumulative job rate (at most every 5 s).
+
 ## v1.1
 ### Fix & Enhancements
 - Improved OneDNN and OpenCL efficiency

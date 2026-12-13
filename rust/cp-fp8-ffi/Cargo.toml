@@ -1,0 +1,17 @@
+[package]
+name = "cp-fp8-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.21"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+primitive-types = "0.12"
+blake3 = "1.8"
+pearl-blake3 = { path = "upstream/pearl-blake3" }
+zk-pow = { path = "upstream/zk-pow" }

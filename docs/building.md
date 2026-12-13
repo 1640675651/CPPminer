@@ -7,7 +7,7 @@ How to build the miner from source. Release zips need none of this; see the [REA
 - MSVC + **CMake** (Windows) or GCC/Clang + CMake (Linux/macOS)
 - **Rust toolchain** (`cargo` / `rustup`, or `conda install -c conda-forge rust`) for in-process proof build and `--verify`
 - **CPU build:** portable scalar baseline with runtime ISA dispatch: x86 AVX512-VNNI/AVX-VNNI-INT8/AVX-VNNI/AVX512-BW/AVX2/SSSE3/scalar and AArch64 I8MM/DotProd/NEON/scalar (`--simd`)
-- **CUDA build:** NVIDIA GPU + CUDA Toolkit 12.x (+ CUTLASS, fetched by `build.ps1`).
+- **CUDA build:** NVIDIA GPU + CUDA Toolkit 12.x and/or 13.x (+ CUTLASS, fetched by `build.ps1`). The CUDA code is a library of its own per toolkit, `cppminer_cuda12.dll` / `cppminer_cuda13.dll` (`libcppminer_cudaN.so` on Linux) next to the executable, which loads one at run time ([CUDA runtime](cuda.md#cuda-runtime)). `build.ps1` builds them with **Ninja** (part of VS's "C++ CMake tools for Windows", or on `PATH`); CUDA 12 also needs the MSVC v143 (VS 2022) toolset, since its nvcc rejects VS 2026's compiler.
 - **OpenCL build:** OpenCL 1.2 runtime ICD from the GPU driver. Windows builds link vendored `third_party/opencl/lib/x64/OpenCL.lib` + Khronos headers (no CUDA/oneAPI/AMD SDK). Optional `cl_khr_integer_dot_product`, `__builtin_amdgcn_sdot4`.
 - **OneDNN build:** Intel XeLP/XeHPG GPU + OpenCL + vendored oneDNN gemmstone/ngen (see `src/onednn/README.md`).
 - **Hexagon build:** Android/Linux on a Snapdragon with a cDSP (tested: Snapdragon 480, Hexagon v66). The miner needs no SDK; the DSP library `libpearlx_skel.so` is built with the Hexagon SDK (see [`src/pearl/hexagon/README.md`](../src/pearl/hexagon/README.md)).
@@ -35,14 +35,18 @@ cmake --build build --config Release
 | `CP_ENABLE_HEXAGON` | OFF | Pearl Snapdragon cDSP (HVX) worker; Android/Linux only |
 | `CP_ENABLE_INTEL_NPU` | OFF | Pearl Intel NPU worker (OpenVINO + patched NPU compiler; `CP_INTEL_NPU_OPENVINO_DIR`, `CP_INTEL_NPU_OPENVINO_BIN_DIR`) |
 | `CP_ENABLE_CUBLAS` | OFF | Link cuBLAS for `--cublas-period` debug path (needs CUDA) |
-| `CP_CUDA_ARCH` | native | e.g. `61` for Pascal |
+| `CP_CUDA_ARCH` | native | e.g. `61` for Pascal; a CUDA 13 build leaves out archs below 75 |
+| `CP_CUDA_BACKEND` | ON | With `CP_ENABLE_CUDA`: build the CUDA backend library `cppminer_cudaN` (N = CUDA major version) with this build's CUDA compiler. OFF: the executable and its loader only, no CUDA compiler needed |
+| `CP_CUDA_BACKEND_ONLY` | OFF | Build only `cppminer_cudaN`, e.g. with a second CUDA toolkit; copy it next to the executable |
+| `CP_ENABLE_PEARL_FP8` | ON if Cargo, Python 3.10+ and Git are found | Pearl V4 FP8 worker and its Rust verifier library (see [pearl_fp8.md](pearl_fp8.md)) |
 
-Enable multiple backends in one binary; select at runtime with `--backend`. Both algos are always compiled in; use `--algo pearl|quantus`. Runtime and compile-time **algo×backend matrix**:
+Enable multiple backends in one binary and select at runtime with `--backend`. The algorithm and backend combinations are:
 
 | | cpu | cuda | opencl | onednn | wgpu | hexagon | intel_npu |
 |--|-----|------|--------|--------|------|---------|-----------|
 | pearl | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | quantus | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ |
+| pearl_fp8 | ✓ | ✓ (RTX 20/30/50) | ✓ (Intel Arc) | ✗ | ✗ | ✗ | ✗ |
 
 ## Build (Windows)
 
@@ -62,10 +66,12 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Cuda,OpenCl
 # Intel NPU: the first build fetches, patches and builds OpenVINO and the NPU compiler (hours)
 powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,IntelNpu
 # Optional debug: link cuBLAS (large DLLs; not needed for production CUTLASS path)
-powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cuda -EnableCublas -CudaArch 61
+powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cuda -EnableCublas -CudaRoot 12.9 -CudaArch 61
 ```
 
-Produces `cppminer.exe` in the repo root (plus `cp_pearl_wgpu_ffi.dll` and `cp_quantus_wgpu_ffi.dll` when wgpu is enabled, and the OpenVINO runtime, the patched NPU compiler and `kernels/intel_npu` with IntelNpu).
+Produces `cppminer.exe` in the repo root (plus `cppminer_cudaN.dll` with Cuda, `cp_pearl_wgpu_ffi.dll` and `cp_quantus_wgpu_ffi.dll` when wgpu is enabled, and the OpenVINO runtime, the patched NPU compiler and `kernels/intel_npu` with IntelNpu).
+
+To build both CUDA backend libraries (GTX 10 through RTX 50 on CUDA 12 and 13 drivers), see [CUDA runtime](cuda.md#cuda-runtime).
 
 ## Build (*nix)
 ```bash

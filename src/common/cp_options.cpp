@@ -2,6 +2,10 @@
 #include "cp_algo.h"
 #include "cp_cli.h"
 #include "cp_config.h"
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_cuda_loader.h"
+#endif
+#include "cp_cutlass.h"
 #include "cp_diagnostics.h"
 #include "cp_state.h"
 #include "cp_version.h"
@@ -20,16 +24,22 @@
 
 static void print_usage(void)
 {
-    printf("CPPminer " CP_VERSION " - multi-algo LuckyPool miner (pearl / quantus)\n");
-    printf("  --algo NAME        pearl (default) or quantus\n");
+    printf("CPPminer " CP_VERSION " - multi-algo LuckyPool miner (pearl / pearl_fp8 / quantus)\n");
+    printf("  --algo NAME        pearl (default), pearl_fp8 or quantus\n");
     {
         char pb[64], qb[64];
         cp_algo_format_backends(CP_ALGO_PEARL, pb, (int)sizeof(pb));
         cp_algo_format_backends(CP_ALGO_QUANTUS, qb, (int)sizeof(qb));
         printf("                     pearl backends: %s\n", pb);
         printf("                     quantus backends: %s\n", qb);
+        cp_algo_format_backends(CP_ALGO_PEARL_FP8, pb, (int)sizeof(pb));
+        printf("                     pearl_fp8 backends: %s\n", pb);
     }
     printf("  --pool URI         stratum+tcp://host:port (required for quantus unless --mock)\n");
+    printf("  --gateway URI      pearl_fp8 gateway TCP miner RPC, tcp://host:port (or --mock)\n");
+    printf("  --fp8-integer      select exact CUDA INT8 emulation for pearl_fp8 (automatic on RTX 20/30)\n");
+    printf("  --fp8-k K          FP8 inner dimension, multiple of 32 (integer default 1024, native 4096)\n");
+    printf("  --fp8-signal MODE  pearl_fp8 signal: poshalf (default, +1 on opposite K halves) or zero\n");
     printf("  --wallet ADDR      wallet address\n");
     printf("  --worker NAME      worker name (default: rig01)\n");
     printf("  --agent NAME       agent string (default: " CP_AGENT_DEFAULT ")\n");
@@ -117,9 +127,11 @@ static void print_usage(void)
            CP_HEXAGON_LAUNCH_MACROS_DEFAULT, CP_HEXAGON_LAUNCH_MACROS_DEFAULT);
     printf("                     the DSP (~1%% slower, almost no CPU)\n");
 #endif
-    printf("  --m N, --n N         matrix rows/cols in units of %d (default %d; each <= %d,\n",
-           CP_MATRIX_UNIT, M_DIM / CP_MATRIX_UNIT, CP_MATRIX_UNITS_MAX);
-    printf("                       m*n <= %d)\n", CP_MATRIX_AREA_MAX);
+    printf("  --m ROWS, --n COLS   raw Pearl matrix dimensions (each <= %d, area <= %lld)\n",
+           CP_MATRIX_DIM_MAX, CP_MATRIX_AREA_MAX);
+    printf("                       omit either for its backend default (common %d x %d).\n", M_DIM, N_DIM);
+    printf("                       RTX 5070 Ti Laptop INT8: 65536 x 262144 packed, 65536 x 163840 onchip-8x20.\n");
+    printf("                       CUDA pearl_fp8 defaults to 2048 rows and a device-aligned width.\n");
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
     printf("  --no-period-gemm     per-tile scan instead of period GEMM (CUDA debug)\n");
     printf("  --batch-size N       launch batch: Pearl col/macro panel (default %d);\n",
@@ -133,7 +145,29 @@ static void print_usage(void)
            K_DIM);
     printf("  --step-major         step-major Ap/BpT panels (lda=%d; cuBLAS period default)\n",
            R_RANK);
+    printf("  --verbose          show CUDA Pearl INT8 preparation timings for each attempt\n");
     printf("  --cutlass-fused      fused CUTLASS GEMM + jackpot (CUDA default)\n");
+    printf("  --cuda-mma MODE      Pearl INT8 auto (default): prefer native onchip-8x20,\n");
+    printf("                       then onchip, then the materialized scan. packed selects\n");
+    printf("                       the materialized path. Other modes: simt, tensorop\n");
+    printf("                       (mma.m8n8k16, 2-stage), tensorop80 (mma.m16n8k32,\n");
+    printf("                       multistage cp.async; sm_80+), tensoropms (multistage\n");
+    printf("                       + m8n8k16; A/B and sm_75 validation)\n");
+    printf("                       onchip builds constant-64 INT8 operands inside the scan (sm_80+,\n");
+    printf("                       GPU matrix generation, otherwise automatic fallback);\n");
+    printf("                       onchip-portable forces the SM80 gather on newer devices\n");
+    printf("                       onchip-8x20 uses contiguous 8x20 V3 proof tiles and a\n");
+    printf("                       persistent 256x160 scan on native SM120a\n");
+    printf("  --cuda-tb TILE       tensorop/tensorop80 threadblock: 128x128, 256x128 or\n");
+    printf("                       128x256 (= 2 virtual 128x128 CTAs, same hash tiles);\n");
+    printf("                       default per GPU: 256x128 on sm_75, 128x128 on sm_80+;\n");
+    printf("                       env CP_CUDA_TB sets the same\n");
+    printf("                       Explicit CUTLASS MMA/tile options select CUTLASS.\n");
+    printf("                       CP_CUDA_PACKED=0 disables packed and on-chip scans.\n");
+    printf("  --cuda-runtime R     CUDA backend library: auto (default: the newest of\n");
+    printf("                       cppminer_cuda13 / cppminer_cuda12 that the driver and\n");
+    printf("                       the selected GPUs can run), 12 or 13; env CP_CUDA_RUNTIME sets\n");
+    printf("                       the same\n");
 #if defined(CP_ENABLE_CUBLAS) && CP_ENABLE_CUBLAS
     printf("  --cublas-period      debug: cuBLAS period GEMM + separate XOR/jackpot\n");
 #endif
@@ -166,11 +200,11 @@ static void print_usage(void)
     printf("  --profile-prep [N]   time OpenCL matrix prep phases (default N=3)\n");
 #endif
     printf("  --max-nonce N        stop after N matrix attempts per job\n");
-    printf("  --dry-run            build proof but do not submit; saves pp_header.bin and\n");
-    printf("                       pp_proof.b64 next to the executable (nothing else is written)\n");
+    printf("  --dry-run            skip submission; Pearl saves pp_header.bin and pp_proof.b64,\n");
+    printf("                       pearl_fp8 exits after the first locally verified share\n");
     printf("  --verify             run in-process zk-pow verify before submit\n");
-    printf("  --cert-version N     force certificate version for verify (1/2=legacy, 3=salted;\n");
-    printf("                       default 3; without this flag, pool notify cert_version wins)\n");
+    printf("  --cert-version N     legacy Pearl: 1/2=legacy, 3=salted (default or pool notify);\n");
+    printf("                       pearl_fp8 accepts version 4\n");
     printf("  --mock / -mock       offline: fixed job, mine until first share, verify, exit\n");
     printf("                       (pearl: zk-pow; quantus: Poseidon2 hash < target)\n");
     printf("  --mock-diff D        mock difficulty (higher = longer before share).\n");
@@ -243,10 +277,25 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
             o->pool_port = cp_cli_pool_uri(cp_cli_value(argc, argv, i), hbuf, sizeof(hbuf));
             o->pool_host = hbuf;
             o->pool_specified = 1;
+        } else if(!strcmp(argv[i], "--fp8-integer")){
+            o->fp8_integer = true;
+        } else if(cp_cli_option(argv[i], "--fp8-k")){
+            o->fp8_k = cp_cli_int(cp_cli_value(argc, argv, i), 1024, 65536);
+            if(o->fp8_k % 32) throw std::invalid_argument("K must be a multiple of 32");
+        } else if(cp_cli_option(argv[i], "--fp8-signal")){
+            const char* mode = cp_cli_value(argc, argv, i);
+            if(!strcmp(mode, "zero")) o->fp8_signal = CpFp8Signal::zero;
+            else if(!strcmp(mode, "poshalf")) o->fp8_signal = CpFp8Signal::poshalf;
+            else throw std::invalid_argument("expected zero or poshalf");
+        } else if(cp_cli_option(argv[i], "--gateway")){
+            const char *uri = cp_cli_value(argc, argv, i);
+            if(strncmp(uri, "tcp://", 6) || strpbrk(uri + 6, "/?#@"))
+                throw std::invalid_argument("expected tcp://host:port");
+            o->gateway_port = cp_cli_pool_uri(uri, o->gateway_host, sizeof(o->gateway_host));
         } else if(cp_cli_option(argv[i], "--algo")){
             const char* algo = cp_cli_value(argc, argv, i);
             if(cp_algo_parse(algo, &o->algo_sel) != 0){
-                fprintf(stderr, "unknown --algo %s (want pearl|quantus)\n", algo);
+                fprintf(stderr, "unknown --algo %s (want pearl|pearl_fp8|quantus)\n", algo);
                 return 1;
             }
         } else if(cp_cli_option(argv[i], "--wallet")){
@@ -381,9 +430,9 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
             parse_macro(cp_cli_value(argc, argv, i), &o->wgpu_macro_m, &o->wgpu_macro_n);
 #endif
         } else if(cp_cli_option(argv[i], "--m") || cp_cli_option(argv[i], "--n")){
-            const int units = cp_cli_int(cp_cli_value(argc, argv, i), 1, CP_MATRIX_UNITS_MAX);
-            if(option == "--m") o->m_units = units;
-            else o->n_units = units;
+            const int dim = cp_cli_int(cp_cli_value(argc, argv, i), 1, CP_MATRIX_DIM_MAX);
+            if(option == "--m") o->matrix_m = dim;
+            else o->matrix_n = dim;
         } else if(!strcmp(argv[i], "--no-period-gemm")){
             o->no_period_gemm = 1;
         } else if(cp_cli_option(argv[i], "--batch-size") || cp_cli_option(argv[i], "--period-batch") ||
@@ -410,6 +459,46 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
 #endif
         } else if(!strcmp(argv[i], "--no-cutlass-fused")){
             o->cutlass_fused = 0;
+        } else if(!strcmp(argv[i], "--cuda-mma") && i + 1 < argc){
+            const char* v = argv[++i];
+            if(!strcmp(v, "auto")) o->cuda_mma = 0;
+            else if(!strcmp(v, "packed")) o->cuda_mma = CP_CUDA_MMA_PACKED;
+            else if(!strcmp(v, "simt")) o->cuda_mma = 1;
+            else if(!strcmp(v, "tensorop")) o->cuda_mma = 2;
+            else if(!strcmp(v, "tensorop80")) o->cuda_mma = 3;
+            else if(!strcmp(v, "tensoropms")) o->cuda_mma = 4;
+            else if(!strcmp(v, "onchip")) o->cuda_mma = CP_CUDA_MMA_ONCHIP;
+            else if(!strcmp(v, "onchip-portable")) o->cuda_mma = CP_CUDA_MMA_ONCHIP_PORTABLE;
+            else if(!strcmp(v, "onchip-8x20")) o->cuda_mma = CP_CUDA_MMA_ONCHIP_8X20;
+            else {
+                fprintf(stderr, "--cuda-mma requires auto, packed, simt, tensorop, tensorop80, "
+                                "tensoropms, onchip, onchip-portable, or onchip-8x20\n");
+                return 1;
+            }
+        } else if(!strcmp(argv[i], "--cuda-tb") && i + 1 < argc){
+            const char* v = argv[++i];
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+            const int tb = cp_cutlass_tb_parse(v);
+            if(tb < 0){
+                fprintf(stderr, "--cuda-tb requires 128x128, 256x128 or 128x256\n");
+                return 1;
+            }
+            cp_cutlass_set_tb(tb);
+#else
+            (void)v;
+#endif
+        } else if(!strcmp(argv[i], "--cuda-runtime") && i + 1 < argc){
+            const char* v = argv[++i];
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+            const int major = cp_cuda_runtime_parse(v);
+            if(major < 0){
+                fprintf(stderr, "--cuda-runtime requires auto or a CUDA major version (12, 13)\n");
+                return 1;
+            }
+            cp_cuda_set_runtime(major);
+#else
+            (void)v;
+#endif
         } else if(!strcmp(argv[i], "--fused-jackpot")){
             o->fused_jackpot = 1;
         } else if(!strcmp(argv[i], "--no-fused-jackpot")){
@@ -488,12 +577,14 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
             o->api_bind = cp_cli_value(argc, argv, i, 64);
         } else if(cp_cli_option(argv[i], "--pool-pass")){
             cp_cli_string(argc, argv, i, pool_pass_global, sizeof(pool_pass_global));
+        } else if(!strcmp(argv[i], "--verbose")){
+            g_verbose = 1;
         } else if(!strcmp(argv[i], "--dry-run")){
             g_dry_run = 1;
         } else if(!strcmp(argv[i], "--verify")){
             g_plain_verify = 1;
         } else if(cp_cli_option(argv[i], "--cert-version")){
-            g_cert_version = (uint32_t)cp_cli_int(cp_cli_value(argc, argv, i), 1, 3);
+            g_cert_version = (uint32_t)cp_cli_int(cp_cli_value(argc, argv, i), 1, 4);
             g_cert_version_forced = 1;
         } else if(!strcmp(argv[i], "--mock") || !strcmp(argv[i], "-mock")){
             g_mock = 1;
@@ -577,15 +668,34 @@ int cp_options_parse(int argc, char** argv, CpOptions* o)
     }
 
     {
-        if(!o->m_units) o->m_units = M_DIM / CP_MATRIX_UNIT;
-        if(!o->n_units) o->n_units = N_DIM / CP_MATRIX_UNIT;
-        if(o->m_units * o->n_units > CP_MATRIX_AREA_MAX){
-            fprintf(stderr, "--m %d --n %d too large: m*n must be <= %d (in units of %d^2)\n",
-                    o->m_units, o->n_units, CP_MATRIX_AREA_MAX, CP_MATRIX_UNIT);
+        if((o->fp8_integer || o->fp8_k) && o->algo_sel != CP_ALGO_PEARL_FP8){
+            fprintf(stderr, "--fp8-integer and --fp8-k require --algo pearl_fp8\n");
             return 1;
         }
-        g_m_active = o->m_units * CP_MATRIX_UNIT;
-        g_n_active = o->n_units * CP_MATRIX_UNIT;
+        if(o->fp8_signal != CpFp8Signal::unset && o->algo_sel != CP_ALGO_PEARL_FP8){
+            fprintf(stderr, "--fp8-signal requires --algo pearl_fp8\n");
+            return 1;
+        }
+        if(o->gateway_port && o->algo_sel != CP_ALGO_PEARL_FP8){
+            fprintf(stderr, "--gateway requires --algo pearl_fp8\n");
+            return 1;
+        }
+        if(g_cert_version_forced && ((o->algo_sel == CP_ALGO_PEARL_FP8) != (g_cert_version == 4))){
+            fprintf(stderr, "pearl_fp8 requires certificate version 4; legacy algorithms take versions 1-3\n");
+            return 1;
+        }
+        if(o->algo_sel == CP_ALGO_PEARL_FP8){
+            if(o->fp8_signal == CpFp8Signal::unset) o->fp8_signal = CpFp8Signal::poshalf;
+            if((o->matrix_m && o->matrix_m < 16) || (o->matrix_n && o->matrix_n < 16)){
+                fprintf(stderr, "pearl_fp8 needs at least 16 rows and 16 columns for a proof tile\n");
+                return 1;
+            }
+        }
+        if(static_cast<long long>(o->matrix_m) * o->matrix_n > CP_MATRIX_AREA_MAX){
+            fprintf(stderr, "matrix %d x %d exceeds the area limit of %lld cells\n",
+                    o->matrix_m, o->matrix_n, CP_MATRIX_AREA_MAX);
+            return 1;
+        }
     }
     return -1;
 }

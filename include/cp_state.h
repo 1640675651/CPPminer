@@ -10,9 +10,22 @@
 extern "C" {
 #endif
 
+#if defined(CP_CUDA_BACKEND_DLL) && CP_CUDA_BACKEND_DLL
+/* The CUDA backend library uses the executable's variables (cp_cuda_backend.h). */
+extern int* cp_cuda_host_cutlass_fused;
+extern const int* cp_cuda_host_verbose;
+extern int* cp_cuda_host_m_active;
+extern int* cp_cuda_host_n_active;
+#define g_cutlass_fused (*cp_cuda_host_cutlass_fused)
+#define g_verbose (*cp_cuda_host_verbose)
+#define g_m_active (*cp_cuda_host_m_active)
+#define g_n_active (*cp_cuda_host_n_active)
+#else
 extern int g_cutlass_fused;
+extern int g_verbose;
 extern int g_m_active;
 extern int g_n_active;
+#endif
 extern char g_workdir[MAX_PATH];
 extern int8_t* h_Ap_global;
 extern int8_t* h_BpT_global;

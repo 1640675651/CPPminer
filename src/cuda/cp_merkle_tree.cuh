@@ -152,10 +152,11 @@ __device__ __forceinline__ void d_mt_store_root_words(
 
 /* Stage 1: keyed chunk CVs + per-block Merkle fold → sub-roots in roots_out.
  * block_offset: launch a subset of the sub-roots (blocks block_offset.. of the full grid). */
+template<bool Fill64>
 __global__ void cp_keyed_chunk_roots_kernel(
     const uint8_t* mat, size_t raw_len, size_t pad_len,
     const uint8_t job_key[32], uint8_t* roots_out, int num_chunks,
-    int block_offset = 0)
+    int block_offset, size_t fill_end)
 {
     extern __shared__ uint32_t smem_leaves[];
     const int tid = threadIdx.x;
@@ -169,8 +170,8 @@ __global__ void cp_keyed_chunk_roots_kernel(
         size_t off = (size_t)global_chunk * D_B3_CHUNK;
         int len = D_B3_CHUNK;
         if(off + (size_t)len > pad_len) len = (int)(pad_len - off);
-        d_b3_keyed_chunk_cv_glob(job_key, (uint64_t)global_chunk, mat, off,
-                                 raw_len, len, cv);
+        d_b3_keyed_chunk_cv_glob<Fill64>(job_key, (uint64_t)global_chunk, mat, off,
+                                        raw_len, len, cv, fill_end);
         for(int i = 0; i < 8; i++)
             d_mt_leaf_word(smem_leaves, i, tid, CP_MT_THREADS) =
                 d_b3_load32(cv + 4 * i);
@@ -298,7 +299,9 @@ __global__ void cp_compute_blake_mt_kernel(
     __syncthreads();
 
     if(tid < CP_MT_CV_WORDS){
-        const size_t base = IsSingleBlock ? 0 : (size_t)bid * D_B3_OUT;
+        /* Overwrite only this CTA's first input, after all its leaves have been
+         * read. Other CTAs may still be loading their own ranges. */
+        const size_t base = (size_t)offset * D_B3_OUT;
         d_b3_store32(roots + base + (size_t)tid * 4,
                      d_mt_leaf_word(smem_leaves, tid, 0, kLeavesPerBlock));
     }
@@ -316,7 +319,7 @@ __global__ void cp_reduce_roots_kernel(
     if(tid < num_leaves){
         for(int i = 0; i < CP_MT_CV_WORDS; i++){
             d_mt_leaf_word(smem_leaves, i, tid, kMaxThreads) =
-                d_b3_load32(roots + (size_t)tid * D_B3_OUT + (size_t)i * 4);
+                d_b3_load32(roots + (size_t)tid * kMaxThreads * D_B3_OUT + (size_t)i * 4);
         }
     }
     __syncthreads();

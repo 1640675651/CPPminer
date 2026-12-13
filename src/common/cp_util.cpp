@@ -1,5 +1,6 @@
 #include "cp_util.h"
 #include "cp_config.h"
+#include "cp_noise.h"
 #include "cp_state.h"
 #include "cp_platform.h"
 
@@ -323,6 +324,7 @@ void cp_pp_set_hash_tile(int h, int w)
 
 static int cp_active_hash_h(void)
 {
+    if(g_cutlass_fused && pearl_onchip_8x20()) return CP_ONCHIP_8X20_HASH_H;
     if(g_cutlass_fused) return CP_CUTLASS_HASH_H;
     if(g_pp_hash_h_override > 0) return g_pp_hash_h_override;
     return PP_HASH_H;
@@ -330,6 +332,7 @@ static int cp_active_hash_h(void)
 
 static int cp_active_hash_w(void)
 {
+    if(g_cutlass_fused && pearl_onchip_8x20()) return CP_ONCHIP_8X20_HASH_W;
     if(g_cutlass_fused) return CP_CUTLASS_HASH_W;
     if(g_pp_hash_w_override > 0) return g_pp_hash_w_override;
     return PP_HASH_W;
@@ -436,9 +439,9 @@ void cp_le_words_to_be_target_hex(const uint32_t tgt[8], char hex[65])
     cp_bin_to_hex(b, 32, hex);
 }
 
-void cp_scale_target_le(uint32_t tgt[8], uint64_t factor)
+int cp_scale_target_le(uint32_t tgt[8], uint64_t factor)
 {
-    if(factor <= 1) return;
+    if(factor <= 1) return 1;
     uint64_t carry = 0;
     for(int i = 0; i < 8; i++){
         uint64_t p = (uint64_t)tgt[i] * factor + carry;
@@ -448,6 +451,7 @@ void cp_scale_target_le(uint32_t tgt[8], uint64_t factor)
     if(carry){
         for(int i = 0; i < 8; i++) tgt[i] = 0xFFFFFFFFu;
     }
+    return carry == 0;
 }
 
 uint64_t cp_jackpot_scale_factor(void)
@@ -502,20 +506,22 @@ int cp_send_json(int sock, const char* json)
 
 int cp_pp_num_row_parts(int m, int contiguous)
 {
-    if(g_cutlass_fused) return m / CP_CUTLASS_HASH_H;
-    if(contiguous) return m / cp_active_hash_h();
+    if(g_cutlass_fused || contiguous) return m / cp_active_hash_h();
     return (m / 128) * 16;
 }
 
 int cp_pp_num_col_parts(int n, int contiguous)
 {
-    if(g_cutlass_fused) return n / CP_CUTLASS_HASH_W;
-    if(contiguous) return n / cp_active_hash_w();
+    if(g_cutlass_fused || contiguous) return n / cp_active_hash_w();
     return (n / 256) * 16;
 }
 
 int cp_pp_num_row_periods(int m, int contiguous)
 {
+    if(g_cutlass_fused && pearl_onchip_8x20()){
+        const int per_cta = CP_ONCHIP_8X20_CTA_M / CP_ONCHIP_8X20_HASH_H;
+        return (m / CP_ONCHIP_8X20_HASH_H + per_cta - 1) / per_cta;
+    }
     if(g_cutlass_fused) return m / CP_CUTLASS_CTA_M;
     if(contiguous) return m / cp_active_hash_h();
     return m / 128;
@@ -523,6 +529,10 @@ int cp_pp_num_row_periods(int m, int contiguous)
 
 int cp_pp_num_col_periods(int n, int contiguous)
 {
+    if(g_cutlass_fused && pearl_onchip_8x20()){
+        const int per_cta = CP_ONCHIP_8X20_CTA_N / CP_ONCHIP_8X20_HASH_W;
+        return (n / CP_ONCHIP_8X20_HASH_W + per_cta - 1) / per_cta;
+    }
     if(g_cutlass_fused) return n / CP_CUTLASS_CTA_N;
     if(contiguous) return n / cp_active_hash_w();
     return n / 256;

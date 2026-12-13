@@ -5,6 +5,9 @@
 #define N_DIM  131072
 #define K_DIM  4096
 #define R_RANK 128
+/* CUDA Pearl dense noise encoding. */
+#define CP_RANGE_MASK 63
+#define CP_ZERO_PT 16
 /* Pearl rank-penalty floor / normalization (zk-pow PENALTY_BASE_RANK). */
 #define PENALTY_BASE_RANK 128
 #if R_RANK < PENALTY_BASE_RANK
@@ -26,6 +29,12 @@
 #define CP_CUTLASS_HASH_H 8
 #define CP_CUTLASS_HASH_W 8
 
+/* One on-chip 256x160 CTA covers 32x8 contiguous 8x20 proof tiles. */
+#define CP_ONCHIP_8X20_CTA_M 256
+#define CP_ONCHIP_8X20_CTA_N 160
+#define CP_ONCHIP_8X20_HASH_H 8
+#define CP_ONCHIP_8X20_HASH_W 20
+
 #define INCOMPLETE_HEADER_BYTES 76
 #define HEADER_HEX_LEN (INCOMPLETE_HEADER_BYTES * 2)
 #define TARGET_HEX_LEN 64
@@ -34,11 +43,9 @@
 
 #define CP_PREPACK_TEST_DIM 8192 /* m = n for --prepack-test */
 
-/* --m / --n are in units of CP_MATRIX_UNIT rows (a multiple of every backend tile/macro size).
- * Caps keep m*K and the hash-tile count (rows/tile * cols/tile) within int range. */
-#define CP_MATRIX_UNIT        1024
-#define CP_MATRIX_UNITS_MAX   256
-#define CP_MATRIX_AREA_MAX    (128 * 128) /* max m_units * n_units */
+/* Limits in raw dimensions. Bound operand lengths and the number of hash tiles. */
+#define CP_MATRIX_DIM_MAX 262144
+#define CP_MATRIX_AREA_MAX (131072LL * 131072LL)
 /* Hexagon: 128x128 macro blocks per DSP launch, rows and columns (32 x 32 = 4096 x 4096). */
 #define CP_HEXAGON_LAUNCH_MACROS_DEFAULT 32
 /* Intel NPU: 128x128 macro blocks per launch, rows and columns (at most 4 columns). */
@@ -82,7 +89,7 @@
 #define CP_JOB_ERROR     (-2)
 
 /* Offline --mock defaults (different difficulty definitions per algo).
- * Pearl: 2^(256 - D) unscaled target, tile applied once (~few–tens of seconds at --m 8 --n 8).
+ * Pearl: 2^(256 - D) unscaled target, tile applied once (~few–tens of seconds at --m 8192 --n 8192).
  * Quantus: Bitcoin-style U512::MAX / D (~1e6 hashes expected). */
 #define CP_MOCK_DIFF_PEARL_DEFAULT    44.0
 #define CP_MOCK_DIFF_QUANTUS_DEFAULT  1000000.0

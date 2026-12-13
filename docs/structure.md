@@ -7,7 +7,8 @@ Source layout, backends and modules, and the developer-fee schedule.
 | Backend | Directory | Status |
 |---------|-----------|--------|
 | CPU | `src/cpu/` | Pearl: SIMD GEMM+XOR |
-| CUDA | `src/cuda/` | Pearl: Pascal dp4a CUTLASS fused GEMM+XOR+jackpot |
+| CUDA | `src/cuda/` | Pearl fused GEMM+XOR+jackpot using GTX 10 integer dot products or RTX 20–50 INT8 tensor cores; Pearl FP8 native and emulated |
+| Pearl FP8 | `src/pearl_fp8/`, `src/opencl/cp_fp8_ocl.cpp`, `rust/cp-fp8-ffi` | Dense V4 E4M3 GEMM, tile lottery, `PlainProofV4` ([pearl_fp8.md](pearl_fp8.md)) |
 | OpenCL | `src/opencl/` | Pearl: fused GEMM+XOR+jackpot (AMD / generic OpenCL) |
 | OneDNN | `src/onednn/` | Pearl: Intel GPU gemmstone IGEMM + tile XOR + GPU jackpot |
 | wgpu | `src/pearl/wgpu/` + `rust/cp-pearl-wgpu-ffi` | Pearl: WGSL fused GEMM+XOR+jackpot (Vulkan / DX12 / Metal), optional LDS staging |
@@ -24,7 +25,7 @@ Source layout, backends and modules, and the developer-fee schedule.
 include/          Public headers (pool, mine, worker, fee, …)
 src/common/       Pool, job loop, fee scheduler, shared worker dispatch
 src/cpu/          CPU worker + fused GEMM+XOR
-src/cuda/         CUDA kernels, CUTLASS, CUDA worker adapter
+src/cuda/         CUDA kernels, CUTLASS, CUDA worker adapter: the cppminer_cudaN library
 src/opencl/       OpenCL fused path + kernels
 src/pearl/hexagon/ Snapdragon cDSP worker; dsp/ = HVX kernel + FastRPC library (Hexagon SDK)
 src/pearl/intel_npu/ Intel NPU worker: OpenVINO launch graph, prebuilt SHAVE kernel, npu_compiler patch + prepare script
@@ -40,6 +41,8 @@ third_party/      blake3, pearl-blake3, zk-pow, plonky2, opencl (+headers), cutl
 - **cp_worker** — Backend selection (`cpu` / `cuda` / `opencl` / `onednn`)
 - **cp_cpu** — Fused GEMM+XOR + host BLAKE3 jackpot
 - **cp_gpu** — CUDA plain_proof path (under `src/cuda/`)
+- **cp_cuda_loader** — Loads a CUDA backend library (`cppminer_cudaN`) and forwards the CUDA calls to it; the interface between the two is `include/cp_cuda_backend.h`
+- **cp_fp8_mine** — Pearl FP8 job loop over the CUDA, OpenCL and CPU FP8 workers
 - **cp_opencl** — OpenCL plain_proof path (under `src/opencl/`)
 - **cp_onednn** — Intel GPU oneDNN/gemmstone path (under `src/onednn/`)
 - **cp_pearl_hexagon** — Snapdragon cDSP HVX GEMM+XOR via FastRPC + host BLAKE3 jackpot (under `src/pearl/hexagon/`)

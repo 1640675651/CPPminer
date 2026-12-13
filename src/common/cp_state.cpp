@@ -1,7 +1,21 @@
 #include "cp_state.h"
+#include "cp_noise.h"
 #include "cp_version.h"
 
+static int g_onchip_8x20 = 0;
+
+void pearl_set_onchip_8x20(int on)
+{
+    g_onchip_8x20 = on != 0;
+}
+
+int pearl_onchip_8x20(void)
+{
+    return g_onchip_8x20;
+}
+
 int g_cutlass_fused = 0;
+int g_verbose = 0;
 int g_m_active = M_DIM;
 int g_n_active = N_DIM;
 char g_workdir[MAX_PATH] = ".";

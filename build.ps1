@@ -9,6 +9,11 @@
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Wgpu
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Cuda,OpenCl,OneDnn -CudaArch 75
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cuda -EnableCublas
+#   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,Cuda -CudaRoot 12.9,13.3 `
+#       -CudaArch "61-real;70-real;75-real;80-real;86-real;89-real;120-real;120-virtual"
+#     (release: one CUDA backend library per toolkit, cppminer_cuda12.dll and cppminer_cuda13.dll,
+#      next to cppminer.exe, which loads the newest one the driver and the GPUs can run; CUDA 13
+#      leaves out sm_61/sm_70)
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,IntelNpu
 #     (IntelNpu: Pearl on the Intel NPU; the first build fetches, patches and builds OpenVINO and the NPU
 #      compiler through src\pearl\intel_npu\prepare_intel_npu_deps.ps1, which takes hours)
@@ -19,7 +24,7 @@
 param(
     [string[]]$Backend = @("Cpu"),
     [string]$CudaArch = "",
-    [string]$CudaRoot = "",
+    [string[]]$CudaRoot = @(),
     [switch]$EnableCublas
 )
 
@@ -63,7 +68,8 @@ if (-not ($EnableCpu -or $EnableCuda -or $EnableOpenCl -or $EnableOneDnn -or $En
 if ($EnableCublas -and -not $EnableCuda) {
     throw "-EnableCublas requires -Backend Cuda (or Cpu,Cuda / ...)"
 }
-$script:VcvarsBat = $null
+$script:VsPath = $null
+$script:NinjaExe = $null
 $script:ClExe = $null
 $script:CmakeExe = $null
 $script:OrigEnv = $null
@@ -106,7 +112,7 @@ function Initialize-MSVC {
     if (-not $vsPath) { throw "MSVC toolchain not found." }
     $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
     if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $vsPath" }
-    $script:VcvarsBat = $vcvars
+    $script:VsPath = $vsPath
     Write-Host "=== MSVC: $vsPath ==="
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -157,20 +163,121 @@ function Find-CMake {
     return $null
 }
 
-function Find-CudaRoot {
-    if ($CudaRoot -and (Test-Path (Join-Path $CudaRoot "bin\nvcc.exe"))) { return $CudaRoot }
+# -CudaRoot entries: a toolkit folder or a version ("12.9"); by default use the newest
+# compatible toolkit. Pascal and Volta require CUDA 12.x or earlier.
+# Each one builds the CUDA backend library of its major version, cppminer_cudaN.dll.
+function Find-CudaToolkits {
     $base = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
-    if (Test-Path $base) {
-        $latest = Get-ChildItem $base -Directory | Sort-Object Name -Descending | Select-Object -First 1
-        if ($latest) { return $latest.FullName }
+    $entries = @($CudaRoot | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($entries.Count -eq 0) {
+        $targets = if ($CudaArch -eq 'native') { Get-GpuArch } else { $CudaArch }
+        $needsLegacy = @($targets -split ';' | Where-Object {
+            $_.Trim() -match '^(\d+)(?:-real|-virtual)?$' -and [int]$Matches[1] -lt 75
+        }).Count -gt 0
+        $latest = Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^v(\d+)\.\d+$' -and
+                (-not $needsLegacy -or [int]$Matches[1] -lt 13) -and
+                (Test-Path (Join-Path $_.FullName 'bin\nvcc.exe')) } |
+            Sort-Object { [version]$_.Name.Substring(1) } -Descending | Select-Object -First 1
+        if (-not $latest -and $needsLegacy) { throw "CUDA architectures $CudaArch include a target below 75. Install CUDA Toolkit 12.9 or specify its folder with -CudaRoot." }
+        if (-not $latest) { throw "CUDA Toolkit not found (needed when -Backend includes Cuda)." }
+        $entries = @($latest.FullName)
     }
-    throw "CUDA Toolkit not found (needed when -Backend includes Cuda)."
+    $toolkits = @()
+    foreach ($entry in $entries) {
+        $dir = if ($entry -match '^\d+\.\d+$') { Join-Path $base "v$entry" } else { $entry }
+        $nvcc = Join-Path $dir "bin\nvcc.exe"
+        if (-not (Test-Path $nvcc)) { throw "CUDA Toolkit not found: $dir (no bin\nvcc.exe)" }
+        $release = (& $nvcc --version) -join "`n"
+        if ($release -notmatch 'release (\d+)\.(\d+)') { throw "Cannot read the CUDA version of $nvcc" }
+        $toolkit = [pscustomobject]@{
+            Root = (Resolve-Path $dir).Path
+            Version = "$($Matches[1]).$($Matches[2])"
+            Major = [int]$Matches[1]
+        }
+        if (@($toolkits | Where-Object { $_.Major -eq $toolkit.Major }).Count -gt 0) {
+            throw "Two CUDA $($toolkit.Major).x toolkits in -CudaRoot: one per major version (cppminer_cuda$($toolkit.Major).dll)"
+        }
+        $toolkits += $toolkit
+    }
+    return $toolkits
+}
+
+function Find-Ninja {
+    $cmd = Get-Command ninja -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
+    # Visual Studio's CMake component ships Ninja.
+    $vsNinja = Join-Path $script:VsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+    if (Test-Path $vsNinja) { return $vsNinja }
+    return $null
+}
+
+# Choose the newest installed compiler accepted by the toolkit's host_config.h.
+# MSVC toolset 14.44 defines _MSC_VER=1944, and vcvars64 takes -vcvars_ver=14.44.
+function Get-MsvcToolsetFor($Toolkit) {
+    $minMsc = 0
+    $maxMsc = if ([version]$Toolkit.Version -lt [version]'13.2') { 1950 } else { [int]::MaxValue }
+    $hostConfig = Join-Path $Toolkit.Root 'include\crt\host_config.h'
+    if ((Test-Path $hostConfig) -and
+        ((Get-Content $hostConfig -Raw) -match '(?m)^\s*#\s*if\s+\(?\s*_MSC_VER\s*<\s*(\d+)\s*\|\|\s*_MSC_VER\s*>=\s*(\d+)')) {
+        $minMsc = [int]$Matches[1]
+        $maxMsc = [int]$Matches[2]
+    }
+    # The compatible v143 toolset may live only under a separate VS 2022 installation.
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $installations = & $vswhere -all -sort -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $best = $null
+    foreach ($install in $installations) {
+        $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path $vcvars)) { continue }
+        $toolDir = Join-Path $install 'VC\Tools\MSVC'
+        foreach ($folder in (Get-ChildItem $toolDir -Directory -ErrorAction SilentlyContinue)) {
+            $v = $null
+            if (-not [version]::TryParse($folder.Name, [ref]$v)) { continue }
+            $msc = ($v.Major + 5) * 100 + $v.Minor
+            if ($msc -lt $minMsc -or $msc -ge $maxMsc -or ($best -and $v -le $best.Version)) { continue }
+            if (-not (Test-Path (Join-Path $folder.FullName 'bin\Hostx64\x64\cl.exe'))) { continue }
+            $best = [pscustomobject]@{ Version = $v; Vcvars = $vcvars }
+        }
+    }
+    if (-not $best) {
+        throw "No installed MSVC toolset is supported by CUDA $($Toolkit.Version). Add a compatible C++ x64/x86 toolset in the Visual Studio Installer."
+    }
+    return $best
+}
+
+# Builds cppminer_cudaN.dll with one toolkit, in its own Ninja build (CP_CUDA_BACKEND_ONLY) under
+# an MSVC toolset that toolkit accepts. Returns nothing: the
+# -Direct build writes to the output stream.
+function Build-CudaBackend($Toolkit) {
+    $toolset = Get-MsvcToolsetFor $Toolkit
+    $dir = Join-Path $BuildDir "cuda$($Toolkit.Version)"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $cmakeArgs = @(
+        "-S", $Root, "-B", $dir, "-G", "Ninja",
+        "-DCMAKE_MAKE_PROGRAM=$($script:NinjaExe)",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCP_CUDA_BACKEND_ONLY=ON",
+        "-DCMAKE_CUDA_COMPILER=$(Join-Path $Toolkit.Root 'bin\nvcc.exe')",
+        "-DCUDAToolkit_ROOT=$($Toolkit.Root)",
+        "-DCP_ENABLE_CUBLAS=$(if ($EnableCublas) { 'ON' } else { 'OFF' })"
+    )
+    if ($CudaArch) { $cmakeArgs += "-DCP_CUDA_ARCH=$CudaArch" }
+    $quoted = ($cmakeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $toolVersion = $toolset.Version.ToString(2)
+    $vcEnv = "call `"$($toolset.Vcvars)`" -vcvars_ver=$toolVersion >nul"
+    Write-Host "=== CUDA $($Toolkit.Version) backend library (MSVC $toolVersion, Ninja): $dir ==="
+    Invoke-External -Command { cmd /c "$vcEnv && `"$($script:CmakeExe)`" $quoted" } `
+        -FailureMessage "cmake configure failed (CUDA $($Toolkit.Version) backend)"
+    Invoke-External -Command { cmd /c "$vcEnv && `"$($script:CmakeExe)`" --build `"$dir`"" } `
+        -FailureMessage "cmake build failed (CUDA $($Toolkit.Version) backend)" -Direct
+    $dll = Join-Path $dir "cppminer_cuda$($Toolkit.Major).dll"
+    if (-not (Test-Path $dll)) { throw "$dll not found after the build" }
 }
 
 # Every installed GPU's arch ("75;120" on a mixed rig): a GPU without its own arch in the build
 # runs JIT-compiled PTX of another arch, with that arch's kernel tuning.
 function Get-GpuArch {
-    if ($CudaArch) { return $CudaArch.Trim() }
     try {
         $archs = @(
             & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null |
@@ -454,12 +561,17 @@ try {
     if ($EnableIntelNpu) {
         Ensure-IntelNpuDeps
     }
+    $cudaToolkits = @()
     if ($EnableCuda) {
         $null = Ensure-Cutlass
-        $CudaRoot = Find-CudaRoot
-        Write-Host "=== CUDA: $CudaRoot ==="
         if (-not $CudaArch) { $CudaArch = Get-GpuArch }
+        $cudaToolkits = @(Find-CudaToolkits)
+        foreach ($t in $cudaToolkits) { Write-Host "=== CUDA $($t.Version): $($t.Root) ===" }
         Write-Host "=== CUDA arch: $CudaArch ==="
+        $script:NinjaExe = Find-Ninja
+        if (-not $script:NinjaExe) {
+            throw "ninja not found (the CUDA backend libraries build with Ninja): install VS 'C++ CMake tools for Windows' or add ninja to PATH"
+        }
     }
     if ($EnableWgpu) {
         $null = Ensure-QuantusMiner
@@ -482,8 +594,9 @@ try {
         "-DCP_ENABLE_INTEL_NPU=$(if ($EnableIntelNpu) { 'ON' } else { 'OFF' })",
         "-DCP_ENABLE_CUBLAS=$(if ($EnableCublas) { 'ON' } else { 'OFF' })"
     )
-    if ($EnableCuda -and $CudaArch) {
-        $cmakeArgs += "-DCP_CUDA_ARCH=$CudaArch"
+    if ($EnableCuda) {
+        # The executable and its CUDA loader; the CUDA backend libraries are built below.
+        $cmakeArgs += "-DCP_CUDA_BACKEND=OFF"
     }
 
     Write-Host "=== CMake configure ==="
@@ -496,6 +609,30 @@ try {
         (Join-Path $CmakeBuild "cppminer.exe")
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $built) { throw "cppminer.exe not found under $CmakeBuild" }
+    if ($EnableCuda) {
+        foreach ($t in $cudaToolkits) { Build-CudaBackend $t }
+        # Keep the previous executable and its libraries usable if any compilation fails.
+        $dllNames = foreach ($t in $cudaToolkits) {
+            $name = "cppminer_cuda$($t.Major).dll"
+            Copy-Item (Join-Path $BuildDir "cuda$($t.Version)\$name") $Root -Force
+            $name
+        }
+        Get-ChildItem -Path $Root -Filter "cppminer_cuda*.dll" -File |
+            Where-Object { $_.Name -match '^cppminer_cuda\d{1,3}\.dll$' -and $_.Name -notin $dllNames } |
+            Remove-Item -Force
+    }
+    $fp8Proof = Join-Path (Split-Path -Parent $built) "cp_fp8_ffi.dll"
+    # The pearl_fp8 proof library ships with any backend that built it (CUDA, OpenCL, oneDNN).
+    if (Test-Path -LiteralPath $fp8Proof) {
+        Copy-Item -LiteralPath $fp8Proof -Destination $Root -Force
+        # Its OpenCL scan kernels exist in the build output only when pearl_fp8 was built.
+        $fp8Kernels = Get-ChildItem -Path (Join-Path (Split-Path -Parent $built) "kernels") `
+            -Filter "cp_fp8_*.cl" -File -ErrorAction SilentlyContinue
+        if ($fp8Kernels) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $Root "kernels") | Out-Null
+            $fp8Kernels | Copy-Item -Destination (Join-Path $Root "kernels") -Force
+        }
+    }
     Copy-Item $built $OutExe -Force
     if ($EnableIntelNpu) {
         Copy-IntelNpuRuntime (Split-Path -Parent $built)

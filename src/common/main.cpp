@@ -1,5 +1,6 @@
 ﻿#include "cp_config.h"
 #include "cp_algo.h"
+#include <initializer_list>
 #include "cp_backend_setup.h"
 #include "cp_diagnostics.h"
 #include "cp_fee.h"
@@ -11,6 +12,9 @@
 #include "cp_state.h"
 #include "cp_util.h"
 #include "cp_worker.h"
+#if CP_ENABLE_PEARL_FP8
+#include "cp_fp8_mine.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +43,36 @@ int main(int argc, char** argv)
         if(rc >= 0) return rc;
     }
 
+    if(opt.algo_sel == CP_ALGO_PEARL_FP8){
+        if(opt.backend_sel == CP_BACKEND_NONE){
+            /* First of cuda, onednn, opencl, cpu that is built and has a usable device; if none
+               probes successfully, the first built one, so its own error is reported. An
+               explicit --backend is never replaced. */
+            opt.backend_sel = CP_BACKEND_CUDA;
+            bool picked = false;
+            for(CpBackendId b : {CP_BACKEND_CUDA, CP_BACKEND_ONEDNN, CP_BACKEND_OPENCL, CP_BACKEND_CPU}){
+                if(!cp_algo_supports(opt.algo_sel, b)) continue;
+                if(!picked){ opt.backend_sel = b; picked = true; }
+#if CP_ENABLE_PEARL_FP8
+                if(cp_fp8_backend_usable(opt, b)){ opt.backend_sel = b; break; }
+#endif
+            }
+        }
+        if(!cp_algo_supports(opt.algo_sel, opt.backend_sel)){
+#if CP_ENABLE_PEARL_FP8
+            fprintf(stderr, "pearl_fp8 in this build requires --backend cuda (RTX 20/30 emulation or RTX 50 native), onednn or opencl (Intel Arc), or cpu.\n");
+#else
+            fprintf(stderr, "pearl_fp8 requires a build with the V4 proof backend and a cuda, onednn or opencl backend\n");
+#endif
+            return 1;
+        }
+        if(opt.list_devices) return cp_list_devices(&opt);
+#if CP_ENABLE_PEARL_FP8
+        return cp_fp8_mine(opt);
+#else
+        return 1;
+#endif
+    }
     if(opt.algo_sel == CP_ALGO_QUANTUS){
         if(opt.backend_sel == CP_BACKEND_NONE)
             opt.backend_sel = CP_BACKEND_CPU;

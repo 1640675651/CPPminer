@@ -69,7 +69,7 @@ OpenMP stays for faster DSPs, whose launches would leave less time per check.
 With `--fused-jackpot` the DSP runs the jackpot itself (HVX BLAKE3, 32 hash tiles
 per vector) and reports only a hit: no records are written for the host, the
 host thread just waits, and a hit is still recomputed on the host before it
-becomes a share. It adds ~3 ms of DSP time per launch; at `--m 32 --n 32` the
+becomes a share. It adds ~3 ms of DSP time per launch; at `--m 32768 --n 32768` the
 scan runs at ~396 GMAC/s instead of ~401, with the miner at ~0% CPU instead of
 ~100% (`pearlx_test -L 4` checks its hits against the host jackpot). The default
 keeps the jackpot on the host.
@@ -108,7 +108,7 @@ backends' macro panels: by default 32 x 32 macros, so 4096 rows x 4096 columns
 
 The DSP runs the launches itself (`pearlx scan_run`): one call covers whole row
 panels, with at most 128 MiB of signal A (the call maps those rows into the
-DSP), so an attempt at `--m 32` is one call and at the default size four. A
+DSP), so an attempt at `--m 32768` is one call and at the default size four. A
 dedicated host thread makes the calls back to back. Host and DSP follow each
 other through a 256-byte uncached control block:
 
@@ -175,7 +175,7 @@ from system memory. Signal A and noisy B dominate; the rest depends only on the
 launch size. With r rows and c columns per launch (`--row-period-batch` x 128,
 `--batch-size` x 128) and k = 4096:
 
-| Buffer | Size | Default (m = n = 131072) | `--m 32 --n 32` | Held in | Kept |
+| Buffer | Size | Default (m = n = 131072) | `--m 32768 --n 32768` | Held in | Kept |
 |---|---|---|---|---|---|
 | Signal A | m·k | 512 MiB | 128 MiB | rpcmem, shared by host and DSP | whole run |
 | Signal A's hash tree (every chunk value and complete parent) | ~m·k / 16 | 32 MiB | 8 MiB | host heap | whole run |
@@ -245,7 +245,7 @@ There are two parts:
      `conda install -c conda-forge rust-std-aarch64-linux-android=<rustc version>`.
      Pass `-DCARGO_EXECUTABLE=<path to cargo>` if cargo is not on `PATH`. Without
      it the build falls back to the proof stub, which can't submit shares. On the
-     phone, a `--m 32 --n 32` share's proof builds in ~0.14 s and verifies in
+     phone, a `--m 32768 --n 32768` share's proof builds in ~0.14 s and verifies in
      ~0.03 s.
 
 ## Run
@@ -258,14 +258,14 @@ environment is needed.
 
 ```sh
 cd /path/to/dir/with/libpearlx_skel.so                    # or: export ADSP_LIBRARY_PATH=<that dir>
-# the default 128x128 size needs ~1.07 GiB; --m 32 --n 32 needs ~310 MiB
-./cppminer --backend hexagon --m 32 --n 32 --pool stratum+tcp://HOST:PORT --wallet prl1... --worker phone
-./cppminer --backend hexagon --m 32 --n 32 --mock --mock-diff 40   # offline: first share + verify
+# the default 131072x131072 size needs ~1.07 GiB; --m 32768 --n 32768 needs ~310 MiB
+./cppminer --backend hexagon --m 32768 --n 32768 --pool stratum+tcp://HOST:PORT --wallet prl1... --worker phone
+./cppminer --backend hexagon --m 32768 --n 32768 --mock --mock-diff 40   # offline: first share + verify
 ```
 
 | Option | Hexagon meaning |
 |---|---|
-| `--m N --n N` | Matrix size in units of 1024 (default 128, as for every backend). Memory is about m·k + n·k bytes plus 50–80 MiB (see [Memory](#memory)): ~1.07 GiB at the default 131072; the measurements here use `--m 32 --n 32` (~310 MiB) |
+| `--m N --n N` | Matrix rows and columns (default 131072 each). Memory is about m·k + n·k bytes plus 50–80 MiB (see [Memory](#memory)): ~1.07 GiB at the default 131072; the measurements here use `--m 32768 --n 32768` (~310 MiB) |
 | `--row-period-batch N` | 128-row macros per DSP launch (default 32 = 4096 rows). Rows set how far each VTCM slice of B and each FastRPC call are amortized. `pearlx_test` per call: 4096 rows 802 GOPS, 8192 rows 813, 16384 rows 818; each doubling also doubles the panel buffer and the record buffers (see [Memory](#memory)) |
 | `--batch-size N` / `--col-period-batch N` | 128-column macros per DSP launch (default 32 = 4096 columns). Columns barely matter: a full-width launch is only 0.3% faster than 4096 columns |
 | `--fused-jackpot` | Run the BLAKE3 jackpot on the DSP instead of the host: ~1% slower, almost no CPU (see above). Default off |

@@ -127,7 +127,7 @@ drive), but the new build tree then expects `N:` on every later build.
 
 ```powershell
 .\cppminer.exe --backend intel_npu --list-devices
-.\cppminer.exe --backend intel_npu --mock --m 8 --n 8
+.\cppminer.exe --backend intel_npu --mock --m 8192 --n 8192
 .\cppminer.exe --backend intel_npu --wallet prl1... --worker rig01
 ```
 
@@ -171,7 +171,7 @@ schedules slightly worse.
 | Mock, default 131072², 2048 × 512 (16384 launches per attempt) | 86.7 s per attempt, 0.81 TMAC/s; job setup 0.58 s (B seed 0.52 s, noisy B 0.05 s); share and proof verify |
 | Same, 8 × 16 tiles | 87.4–88.0 s per attempt, 0.80 TMAC/s |
 | Mock, default 131072², `--row-period-batch 4 --col-period-batch 4` (65536 launches, 8 × 16 tiles) | 93.4 s per attempt, 0.75 TMAC/s |
-| Mock, `--m 8 --n 8`, 2048 × 512 (64 launches per attempt) | 0.35 s per attempt, 0.65–0.75 TMAC/s; share and 16 × 16 proof verify |
+| Mock, `--m 8192 --n 8192`, 2048 × 512 (64 launches per attempt) | 0.35 s per attempt, 0.65–0.75 TMAC/s; share and 16 × 16 proof verify |
 
 Per full-size attempt the host spends about 0.3 s building noisy A panels and 13.4 s of jackpot, all on the driving
 thread while the NPU runs the queued launches (it is busy 15% of the attempt; with 8 × 16 tiles 25 s, and four

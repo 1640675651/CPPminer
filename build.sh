@@ -11,6 +11,11 @@
 #   ./build.sh --backend cpu,hexagon   (Termux on Snapdragon; DSP library: src/pearl/hexagon/dsp)
 #   ./build.sh --backend cpu,cuda,opencl --cuda-arch 75
 #   ./build.sh --backend cuda --enable-cublas
+#   ./build.sh --backend cpu,cuda --cuda-root /usr/local/cuda-12.9,/usr/local/cuda-13.3 \
+#       --cuda-arch "61-real;70-real;75-real;80-real;86-real;89-real;120-real;120-virtual"
+#     (release: one CUDA backend library per toolkit, libcppminer_cuda12.so and
+#      libcppminer_cuda13.so, next to cppminer, which loads the newest one the driver and the
+#      GPUs can run; CUDA 13 leaves out sm_61/sm_70)
 #
 # Dependencies downloaded:
 #   BLAKE3 1.8.5          (always, for CPU hashing)
@@ -29,6 +34,7 @@ set -euo pipefail
 # ── Defaults ──────────────────────────────────────────────────────────────────
 BACKENDS=("cpu")
 CUDA_ARCH=""
+CUDA_ROOTS=()
 ENABLE_CUBLAS=0
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${PROJECT_ROOT}/build"
@@ -46,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             CUDA_ARCH="$2"
             shift 2
             ;;
+        --cuda-root)
+            IFS=',' read -ra CUDA_ROOTS <<< "$2"
+            shift 2
+            ;;
         --enable-cublas)
             ENABLE_CUBLAS=1
             shift
@@ -56,6 +66,8 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --backend CPU[,CUDA[,OpenCl[,OneDnn[,wgpu[,hexagon]]]]]  Backends to build (default: cpu)"
             echo "  --cuda-arch ARCH               CUDA compute arch e.g. 75, 86 (default: auto)"
+            echo "  --cuda-root DIR[,DIR]          CUDA toolkit(s), one CUDA backend library each"
+            echo "                                 (default: CUDA_HOME, /usr/local/cuda, or latest compatible installation)"
             echo "  --enable-cublas                Link cuBLAS (requires CUDA)"
             echo "  --help, -h                     Show this help"
             exit 0
@@ -224,31 +236,27 @@ ensure_cutlass() {
 }
 
 # ── Auto-detect CUDA root ────────────────────────────────────────────────────
+cuda_version() {
+    "$1/bin/nvcc" --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\),.*/\1/p'
+}
+
 find_cuda_root() {
-    # CUDA_HOME first so an explicit choice wins; ":-" keeps `set -u` quiet
-    # when it is not exported (the usual case outside CUDA docker images).
-    local candidates=(
-        "${CUDA_HOME:-}"
-        "/usr/local/cuda"
-        "/usr/local/cuda-"*
-    )
-    local c
-    for c in "${candidates[@]}"; do
-        [[ -z "$c" || ! -d "$c" ]] && continue
-        if [[ -x "${c}/bin/nvcc" ]]; then
-            echo "$c"
-            return 0
+    # Prefer CUDA_HOME and the system default when compatible. An explicit --cuda-root
+    # is handled separately and always wins.
+    local root version latest="" latest_key=0 key
+    for root in "${CUDA_HOME:-}" /usr/local/cuda /usr/local/cuda-*; do
+        [[ -n "$root" && -x "$root/bin/nvcc" ]] || continue
+        version=$(cuda_version "$root") || continue
+        [[ -n "$version" ]] || continue
+        if (( needs_legacy && ${version%%.*} >= 13 )); then continue; fi
+        if [[ "$root" == "${CUDA_HOME:-}" || "$root" == /usr/local/cuda ]]; then
+            echo "$root"; return 0
         fi
+        key=$(( ${version%%.*} * 1000 + ${version#*.} ))
+        if (( key > latest_key )); then latest=$root; latest_key=$key; fi
     done
-    # Fallback: find latest CUDA directory
-    if ls /usr/local/cuda-* &>/dev/null; then
-        local latest
-        latest=$(ls -d /usr/local/cuda-* 2>/dev/null | sort -r | head -n1)
-        if [[ -x "${latest}/bin/nvcc" ]]; then
-            echo "$latest"; return 0
-        fi
-    fi
-    return 1
+    [[ -n "$latest" ]] || return 1
+    echo "$latest"
 }
 
 # ── Auto-detect CUDA arch ────────────────────────────────────────────────────
@@ -321,10 +329,38 @@ if (( ENABLE_WGPU )); then
 fi
 
 if (( ENABLE_CUDA )); then
-    CUDA_ROOT=$(find_cuda_root) || fail "CUDA Toolkit not found (needed for --backend cuda). Set --cuda-arch or install CUDA."
-    log "CUDA: ${CUDA_ROOT}"
     CUDA_ARCH=$(detect_cuda_arch)
     log "CUDA arch: ${CUDA_ARCH}"
+    if (( ${#CUDA_ROOTS[@]} == 0 )); then
+        needs_legacy=0
+        targets=$CUDA_ARCH
+        if [[ "$targets" == native ]]; then targets=$(CUDA_ARCH= detect_cuda_arch); fi
+        IFS=';' read -ra requested_archs <<< "${targets// /}"
+        for arch in "${requested_archs[@]}"; do
+            if [[ "$arch" =~ ^([0-9]+)(-real|-virtual)?$ ]] && (( BASH_REMATCH[1] < 75 )); then
+                needs_legacy=1
+            fi
+        done
+        if ! CUDA_ROOT=$(find_cuda_root); then
+            if (( needs_legacy )); then fail "CUDA architectures ${CUDA_ARCH} include a target below 75. Install CUDA Toolkit 12.9 or specify its folder with --cuda-root."; fi
+            fail "CUDA Toolkit not found. Set --cuda-root or install CUDA."
+        fi
+        CUDA_ROOTS=("${CUDA_ROOT}")
+    fi
+    cuda_versions=()
+    cuda_majors=()
+    for cuda_root in "${CUDA_ROOTS[@]}"; do
+        [[ -x "${cuda_root}/bin/nvcc" ]] || fail "No CUDA Toolkit at ${cuda_root} (no bin/nvcc)"
+        version=$(cuda_version "$cuda_root")
+        [[ -n "$version" ]] || fail "Cannot read CUDA toolkit version from ${cuda_root}/bin/nvcc"
+        major=${version%%.*}
+        for previous in "${cuda_majors[@]}"; do
+            [[ "$previous" != "$major" ]] || fail "Two CUDA ${major}.x toolkits in --cuda-root: specify one per major version"
+        done
+        cuda_versions+=("$version")
+        cuda_majors+=("$major")
+        log "CUDA ${version}: ${cuda_root}"
+    done
     ensure_cutlass
 fi
 
@@ -362,7 +398,8 @@ if [[ -n "$CMAKE_EXE" ]]; then
     )
 
     if (( ENABLE_CUDA )); then
-        cmake_args+=(-DCP_CUDA_ARCH="${CUDA_ARCH}")
+        # Keep the host's compiler cache independent of which CUDA toolkits were requested.
+        cmake_args+=(-DCP_CUDA_BACKEND=OFF)
     fi
 
     # On Windows CMake defaults to an MSVC generator (Visual Studio / NMake).
@@ -404,7 +441,52 @@ if [[ -n "$CMAKE_EXE" ]]; then
     if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
         cp_out_name="cppminer.exe"
     fi
+    if (( ENABLE_CUDA )); then
+        cuda_libs=()
+        for i in "${!CUDA_ROOTS[@]}"; do
+            cuda_root=${CUDA_ROOTS[i]}
+            cuda_dir="${BUILD_DIR}/cuda${cuda_versions[i]}"
+            major=${cuda_majors[i]}
+            log "CUDA backend library with ${cuda_root}: ${cuda_dir}"
+            cmake -S "${PROJECT_ROOT}" -B "${cuda_dir}" -DCMAKE_BUILD_TYPE=Release \
+                -DCP_CUDA_BACKEND_ONLY=ON \
+                -DCMAKE_CUDA_COMPILER="${cuda_root}/bin/nvcc" -DCUDAToolkit_ROOT="${cuda_root}" \
+                -DCP_CUDA_ARCH="${CUDA_ARCH}" -DCP_ENABLE_CUBLAS=$(( ENABLE_CUBLAS ? 1 : 0 )) \
+                || fail "CMake configure failed (${cuda_root})"
+            cmake --build "${cuda_dir}" --config Release || fail "CMake build failed (${cuda_root})"
+            lib_name="libcppminer_cuda${major}.so"
+            if [[ "$cp_out_name" == *.exe ]]; then lib_name="cppminer_cuda${major}.dll"; fi
+            lib="${cuda_dir}/${lib_name}"
+            if [[ -f "${cuda_dir}/Release/${lib_name}" ]]; then lib="${cuda_dir}/Release/${lib_name}"; fi
+            [[ -f "$lib" ]] || fail "CUDA backend ${lib_name} missing from ${cuda_dir}"
+            cuda_libs+=("$lib")
+        done
+        # Publish only the requested versions once every build has succeeded.
+        cp -f "${cuda_libs[@]}" "${PROJECT_ROOT}/"
+        for lib in "${PROJECT_ROOT}"/libcppminer_cuda*.so "${PROJECT_ROOT}"/cppminer_cuda*.dll; do
+            [[ -f "$lib" ]] || continue
+            name=${lib##*/}
+            if [[ "$cp_out_name" == *.exe ]]; then
+                [[ "$name" =~ ^cppminer_cuda([0-9]{1,3})\.dll$ ]] || continue
+            else
+                [[ "$name" =~ ^libcppminer_cuda([0-9]{1,3})\.so$ ]] || continue
+            fi
+            [[ " ${cuda_majors[*]} " == *" ${BASH_REMATCH[1]} "* ]] || rm -f "$lib"
+        done
+    fi
     cp -f "$exe" "${PROJECT_ROOT}/${cp_out_name}"
+    # The pearl_fp8 proof library ships with any backend that built it (CUDA, OpenCL, oneDNN).
+    fp8_runtime=libcp_fp8_ffi.so
+    if [[ "$cp_out_name" == *.exe ]]; then fp8_runtime=cp_fp8_ffi.dll; fi
+    if [[ -f "$(dirname "$exe")/${fp8_runtime}" ]]; then
+        cp -f "$(dirname "$exe")/${fp8_runtime}" "${PROJECT_ROOT}/${fp8_runtime}"
+        # Its OpenCL scan kernels exist in the build output only when pearl_fp8 was built.
+        for k in "$(dirname "$exe")"/kernels/cp_fp8_*.cl; do
+            [[ -f "$k" ]] || continue
+            mkdir -p "${PROJECT_ROOT}/kernels"
+            cp -f "$k" "${PROJECT_ROOT}/kernels/"
+        done
+    fi
     if (( ENABLE_WGPU )); then
         exe_dir=$(dirname "$exe")
         for runtime in \

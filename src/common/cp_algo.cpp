@@ -6,6 +6,10 @@
 int cp_algo_parse(const char* name, CpAlgoId* out)
 {
     if(!name || !out) return -1;
+    if(!strcmp(name, "pearl_fp8")){
+        *out = CP_ALGO_PEARL_FP8;
+        return 0;
+    }
     if(!strcmp(name, "pearl")){
         *out = CP_ALGO_PEARL;
         return 0;
@@ -21,6 +25,7 @@ int cp_algo_parse(const char* name, CpAlgoId* out)
 const char* cp_algo_name(CpAlgoId algo)
 {
     switch(algo){
+    case CP_ALGO_PEARL_FP8: return "pearl_fp8";
     case CP_ALGO_QUANTUS: return "quantus";
     case CP_ALGO_PEARL:
     default: return "pearl";
@@ -30,6 +35,23 @@ const char* cp_algo_name(CpAlgoId algo)
 int cp_algo_supports(CpAlgoId algo, CpBackendId backend)
 {
     if(backend == CP_BACKEND_NONE) return 0;
+    if(algo == CP_ALGO_PEARL_FP8){
+#if CP_ENABLE_PEARL_FP8
+        if(backend == CP_BACKEND_CUDA) return cp_worker_has_cuda();
+#if defined(CP_ENABLE_FP8_OCL) && CP_ENABLE_FP8_OCL
+        /* Exact B200 emulation on OpenCL GPUs (XMX on Intel Arc). */
+        if(backend == CP_BACKEND_ONEDNN) return cp_worker_has_onednn();
+        if(backend == CP_BACKEND_OPENCL) return cp_worker_has_opencl();
+#endif
+#if defined(CP_ENABLE_FP8_CPU) && CP_ENABLE_FP8_CPU
+        /* Exact B200 GEMM on the host (AVX-VNNI, AVX2 or scalar). */
+        if(backend == CP_BACKEND_CPU) return 1;
+#endif
+        return 0;
+#else
+        return 0;
+#endif
+    }
     if(backend == CP_BACKEND_WGPU)
         return cp_worker_has_wgpu() &&
                (algo == CP_ALGO_QUANTUS || algo == CP_ALGO_PEARL);

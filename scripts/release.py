@@ -9,11 +9,15 @@ Usage (after build.ps1):
 DLLs are found by reading the PE import (and delay-import) tables of the exe, then of every
 DLL that gets bundled, so new dependencies are picked up automatically:
   - next to the exe (cp_*_wgpu_ffi.dll, ...)      -> bundled
+  - CUDA backend libraries (cppminer_cuda*.dll)    -> bundled: the exe loads them at run time, the
+                                                      newest one the driver and the GPUs can run
   - CUDA runtime (cudart64_*.dll)                  -> bundled from CUDA_PATH\\bin
   - VC++ runtime (msvcp140, vcruntime140, vcomp140) -> bundled from the VS redist folder
   - OpenCL.dll                                     -> skipped (installed by the GPU driver)
   - Windows system DLLs / api-ms-* sets            -> skipped
 Anything else is an error, so a release never ships with a missing dependency.
+For a Windows x64 MSVC build with the V4 proof DLL, Cargo reads the locked
+build sources offline to bundle the dependency copyright and license notices.
 
 The main zip also carries the example launch scripts in EXAMPLE_SCRIPTS (scripts/*.bat), next to
 cppminer.exe.
@@ -30,11 +34,13 @@ import argparse
 import glob
 import hashlib
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -248,7 +254,17 @@ def main():
     vcrt, cudart = not args.no_vcrt, not args.no_cudart
     has_npu = "openvino.dll" in (n.lower() for n in pe_imports(exe))
 
-    bundled, skipped, errors = resolve_dlls([exe], exe_dir, vcrt, cudart)
+    # The CUDA backend libraries are loaded at run time, not imported (src/common/cp_cuda_loader.cpp).
+    with open(exe, "rb") as f:
+        has_cuda = b"cp_cuda_backend_open" in f.read()
+    cuda_libs = []
+    if has_cuda:
+        cuda_libs = sorted(os.path.join(exe_dir, name) for name in os.listdir(exe_dir)
+                           if re.fullmatch(r"cppminer_cuda[0-9]{1,3}\.dll", name, re.I))
+    bundled, skipped, errors = resolve_dlls([exe] + cuda_libs, exe_dir, vcrt, cudart)
+    if has_cuda and not cuda_libs:
+        errors.append("cppminer_cuda*.dll: the exe has the CUDA backend but no CUDA backend library "
+                      "is next to it (run build.ps1 -Backend ...,Cuda)")
     npu_files = []
     if has_npu:
         roots = []
@@ -281,7 +297,17 @@ def main():
     for script in EXAMPLE_SCRIPTS:
         files.append((os.path.join(ROOT, "scripts", script), script))
 
-    zips = [package(args.out, name, name, files)]
+    if "cp_fp8_ffi.dll" in bundled:
+        from fp8_licenses import fp8_license_files
+        with tempfile.TemporaryDirectory() as scratch:
+            try:
+                files.extend(fp8_license_files(Path(ROOT), Path(scratch)))
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"error: FP8 release notices: {exc}", file=sys.stderr)
+                return 1
+            zips = [package(args.out, name, name, files)]
+    else:
+        zips = [package(args.out, name, name, files)]
     if npu_files:
         npu_name = name + "_intel_npu_runtime"
         zips.append(package(args.out, npu_name, npu_name, npu_files))
@@ -313,7 +339,8 @@ def package(out, zip_name, top, files):
     zip_path = os.path.join(out, zip_name + ".zip")
     if os.path.exists(zip_path):
         os.remove(zip_path)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    # Cargo archives can timestamp their notices at the Unix epoch, before ZIP's minimum year.
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as z:
         for _, rel in files:
             z.write(os.path.join(stage, rel), os.path.join(top, rel))
 

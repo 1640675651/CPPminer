@@ -20,10 +20,19 @@ extern const uint8_t PEARL_CONTIGUOUS_16x16_CONFIG[52];
 extern const uint8_t PEARL_CONTIGUOUS_4x64_CONFIG[52];
 /* Case 7.1 epilogue scatter: 16 A rows x 8 B cols per hash tile. */
 extern const uint8_t PEARL_CUTLASS_CONFIG[52];
+extern const uint8_t PEARL_ONCHIP_8X20_CONFIG[52];
 
 void pearl_set_cutlass_fused(int on);
+void pearl_set_onchip_8x20(int on);
+int pearl_onchip_8x20(void);
 
+#if defined(CP_CUDA_BACKEND_DLL) && CP_CUDA_BACKEND_DLL
+/* The CUDA backend library uses the executable's copy (cp_cuda_backend.h). */
+extern const uint8_t* cp_cuda_host_seed_label_a;
+#define PEARL_SEED_LABEL_A cp_cuda_host_seed_label_a
+#else
 extern const uint8_t PEARL_SEED_LABEL_A[32];
+#endif
 extern const uint8_t PEARL_SEED_LABEL_B[32];
 
 void pearl_set_contiguous_tiles(int on);

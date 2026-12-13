@@ -101,6 +101,14 @@ const uint8_t PEARL_CUTLASS_CONFIG[52] = {
     0x00, 0x00, 0x00, 0x00
 };
 
+/* k=4096, rank=128, row offsets 0..7 and column offsets 0..19.
+ * Each six-byte PeriodicPattern starts with (stride - 1, length - 1). */
+const uint8_t PEARL_ONCHIP_8X20_CONFIG[52] = {
+    0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x13, 0x00, 0x00, 0x00, 0x00
+};
+
 static int g_pearl_contiguous_tiles = 0;
 static int g_pearl_contiguous_tile_mr = 8;
 static int g_pearl_contiguous_tile_w = 16;
@@ -134,6 +142,8 @@ void pearl_set_cutlass_fused(int on){
 }
 
 static const uint8_t* pearl_active_mining_config(void){
+    if(g_pearl_cutlass_fused && pearl_onchip_8x20())
+        return PEARL_ONCHIP_8X20_CONFIG;
     if(g_pearl_cutlass_fused)
         return PEARL_CUTLASS_CONFIG;
     if(g_pearl_contiguous_tiles) {

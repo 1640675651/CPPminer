@@ -173,6 +173,7 @@ int cp_run_test_modes(CpOptions* o)
         cp_worker_set_step_major_ap(o->step_major_ap);
         cp_worker_set_cutlass_fused(o->cutlass_fused);
         pearl_set_cutlass_fused(o->cutlass_fused);
+        g_cutlass_fused = o->cutlass_fused;
         printf("[profile-scan] m=%d n=%d\n", g_m_active, g_n_active);
         fflush(stdout);
         return cp_gpu_run_scan_profile(o->devs[0], g_m_active, g_n_active, 2, o->profile_runs) != 0;

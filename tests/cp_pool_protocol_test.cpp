@@ -5,6 +5,7 @@
 #include "cp_json_frame.h"
 #include "cp_json_text.hpp"
 #include "cp_pool.h"
+#include "cp_noise.h"
 #include "cp_state.h"
 #include "cp_submit_table.hpp"
 #include "cp_util.h"
@@ -156,5 +157,25 @@ int main()
     cp_mock_target_from_difficulty(44.0, tgt);
     cp_le_words_to_be_target_hex(tgt, hex);
     assert(strcmp(hex, "0000000000100000000000000000000000000000000000000000000000000000") == 0);
+
+    // Native CUDA scans 256x160 CTAs and publishes complete logical 8x20 tickets.
+    g_cutlass_fused = 1;
+    pearl_set_onchip_8x20(1);
+    assert(cp_jackpot_scale_factor() == 655360);
+    assert(cp_pp_macs_per_hash_tile() == 655360.0);
+    assert(cp_pp_num_row_parts(258, 0) == 32 && cp_pp_num_row_periods(258, 0) == 1);
+    assert(cp_pp_num_row_parts(264, 0) == 33 && cp_pp_num_row_periods(264, 0) == 2);
+    assert(cp_pp_num_col_parts(1024, 0) == 51 && cp_pp_num_col_periods(1024, 0) == 7);
+    assert(cp_pp_num_col_parts(179, 0) == 8 && cp_pp_num_col_periods(179, 0) == 1);
+    assert(cp_pp_num_col_parts(180, 0) == 9 && cp_pp_num_col_periods(180, 0) == 2);
+    assert(cp_be_target_hex_to_le_words("0000199999999999999999999999999999999999999999999999999999999999", tgt));
+    assert(cp_scale_target_le(tgt, cp_jackpot_scale_factor()));
+    cp_le_words_to_be_target_hex(tgt, hex);
+    assert(strcmp(hex, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa0000") == 0);
+    assert(cp_be_target_hex_to_le_words("000019999999999999999999999999999999999999999999999999999999999a", tgt));
+    assert(!cp_scale_target_le(tgt, cp_jackpot_scale_factor()));
+    pearl_set_onchip_8x20(0);
+    assert(cp_jackpot_scale_factor() == 262144);
+    assert(cp_pp_num_col_parts(1024, 0) == 128);
     return 0;
 }
