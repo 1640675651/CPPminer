@@ -45,6 +45,9 @@ int cp_fp8_cuda_scan_prepared(CpFp8CudaPrepared* state, uint32_t h, uint32_t w,
                               const uint8_t key[32], const uint8_t target_le[32],
                               uint64_t first_tile, uint64_t tile_count, CpFp8CudaHit* hits,
                               uint32_t capacity, uint32_t* found, char* error, size_t error_size);
+int cp_fp8_cuda_build_commitment(int device, const uint8_t key[32], size_t bytes, uint32_t k,
+                                 uint32_t pattern, uint8_t* nodes, size_t node_count,
+                                 char* error, size_t error_size);
 void cp_fp8_cuda_destroy(CpFp8CudaPrepared* state);
 
 #ifdef __cplusplus
@@ -56,6 +59,7 @@ struct CpFp8CudaOps {
     decltype(&cp_fp8_cuda_scan_prepared) scan;
     decltype(&cp_fp8_cuda_destroy) destroy;
     decltype(&cp_fp8_cuda_prepare_poshalf) prepare_poshalf;
+    CpFp8BuildCommitment build_commitment;
 };
 #endif
 #endif

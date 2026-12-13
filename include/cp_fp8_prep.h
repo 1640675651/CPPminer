@@ -1,7 +1,21 @@
 #ifndef CP_FP8_PREP_H
 #define CP_FP8_PREP_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+/* A commitment consists of 32-byte hashes, with each whole level in order
+ * from the 1024-byte leaves to the root. A final partial leaf is zero-padded. */
+enum {
+    CP_FP8_COMMIT_ZERO = 0,
+    CP_FP8_COMMIT_UNIT_SCALES = 1,
+    CP_FP8_COMMIT_POSHALF_A = 2,
+    CP_FP8_COMMIT_POSHALF_B = 3,
+    CP_FP8_COMMIT_USE_CPU = 1
+};
+typedef int (*CpFp8BuildCommitment)(int device, const uint8_t key[32], size_t bytes,
+                                     uint32_t k, uint32_t pattern, uint8_t* nodes,
+                                     size_t node_count, char* error, size_t error_size);
 
 /* Host transcript for a dense V4 B200 attempt with zero signals in all scanned
  * rows and BF16 unit block scales. The commitment includes a fresh unscanned

@@ -53,6 +53,7 @@ struct GpuOps {
     const char* engine;
     uint32_t columns;  // default N when not device-aligned (0: device-aligned GPU default)
     const char* (*describe)(int device);  // engine after create, or null to use `engine`
+    CpFp8BuildCommitment build_commitment;
 };
 
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
@@ -76,7 +77,7 @@ GpuOps cuda_ops = {
                                 hits, capacity, found, error, size);
     },
     [](void* state) { g_cuda_ops->destroy(static_cast<CpFp8CudaPrepared*>(state)); },
-    false, "cuda", "native SM120a", 0, nullptr,
+    false, "cuda", "native SM120a", 0, nullptr, nullptr,
 };
 #endif
 
@@ -100,7 +101,7 @@ GpuOps ocl_ops = {
                                         hits, capacity, found, error, size);
     },
     [](void* state) { cp_fp8_ocl_destroy(static_cast<CpFp8OclPrepared*>(state)); },
-    true, "opencl", "OpenCL exact FP8 emulation", 0, cp_fp8_ocl_engine,
+    true, "opencl", "OpenCL exact FP8 emulation", 0, cp_fp8_ocl_engine, nullptr,
 };
 #endif
 
@@ -132,6 +133,7 @@ const GpuOps cpu_ops = {
         std::snprintf(text, sizeof(text), "CPU exact FP8 GEMM (%s)", cp_fp8_cpu_isa());
         return text;
     },
+    nullptr,
 };
 #endif
 
@@ -147,6 +149,7 @@ const GpuOps* ops_for(const CpOptions& opt, CpBackendId backend, bool quiet = fa
         g_cuda_ops = cp_cuda_fp8_ops(opt.devs[0], opt.fp8_integer, &integer, quiet);
         if(!g_cuda_ops) return nullptr;
         cuda_ops.integer = integer;
+        cuda_ops.build_commitment = g_cuda_ops->build_commitment;
         cuda_ops.engine = integer ? "integer tensor-core emulation" : "native SM120a";
         return &cuda_ops;
     }
@@ -309,10 +312,9 @@ Result scan_attempt(const CpOptions& opt, const CpFp8GatewayJob* job, const CpFp
     auto& scan = half.base;
     const uint8_t* header = job ? data.header : nullptr;
     const uint8_t* parent = job ? data.parent : nullptr;
-    Attempt attempt(poshalf
-        ? cp_fp8_prepare_poshalf(header, parent, target, nonce, m, n, k, tile_h, tile_w, &half, error, sizeof(error))
-        : cp_fp8_prepare_constant(header, parent, target, nonce, m, n, k, tile_h, tile_w, &scan, error, sizeof(error)),
-        cp_fp8_free_constant);
+    Attempt attempt(cp_fp8_prepare_resident(header, parent, target, nonce, m, n, k, tile_h, tile_w,
+                                            poshalf, gpu.build_commitment, opt.devs[0],
+                                            &half, error, sizeof(error)), cp_fp8_free_constant);
     if(!attempt){
         fprintf(stderr, "[fp8] preparing dense V4 attempt: %s\n", error);
         return Result::failure;

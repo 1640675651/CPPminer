@@ -309,6 +309,7 @@ if(CP_ENABLE_CUDA)
         src/cuda/cp_cutlass_gemm.cu
         src/cuda/cp_turing_scan.cu
         src/cuda/cp_cuda_worker.cpp
+        src/cuda/cp_fp8_commit.cu
         src/qpow/cuda/cp_qpow_cuda.cu
     )
     list(APPEND CP_INCLUDE_DIRS

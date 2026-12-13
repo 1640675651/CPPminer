@@ -6,6 +6,7 @@ mod gateway;
 use anyhow::{anyhow, ensure, Result};
 use attempt::{mock_headers, Attempt};
 use constant::ConstantAttempt;
+use constant_tree::{BuildCommitment, TreeBuilder};
 use primitive_types::U256;
 use std::{
     ffi::c_char,
@@ -262,6 +263,7 @@ pub unsafe extern "C" fn cp_fp8_prepare_constant(
             h,
             w,
             false,
+            None,
             out,
             |x| x.base,
             err,
@@ -297,6 +299,47 @@ pub unsafe extern "C" fn cp_fp8_prepare_poshalf(
             h,
             w,
             true,
+            None,
+            out,
+            |x| x,
+            err,
+            cap,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cp_fp8_prepare_resident(
+    header76: *const u8,
+    parent108: *const u8,
+    target_le32: *const u8,
+    nonce: u64,
+    m: u32,
+    n: u32,
+    k: u32,
+    h: u32,
+    w: u32,
+    poshalf: std::ffi::c_int,
+    build_commitment: Option<BuildCommitment>,
+    device: std::ffi::c_int,
+    out: *mut CpFp8HalfPrepInput,
+    err: *mut c_char,
+    cap: usize,
+) -> *mut ConstantAttempt {
+    let builder = build_commitment.map(|build| TreeBuilder { build, device });
+    unsafe {
+        prepare_constant(
+            header76,
+            parent108,
+            target_le32,
+            nonce,
+            m,
+            n,
+            k,
+            h,
+            w,
+            poshalf != 0,
+            builder.as_ref(),
             out,
             |x| x,
             err,
@@ -316,6 +359,7 @@ unsafe fn prepare_constant<T: Default>(
     h: u32,
     w: u32,
     poshalf: bool,
+    builder: Option<&TreeBuilder>,
     out: *mut T,
     select: impl FnOnce(CpFp8HalfPrepInput) -> T,
     err: *mut c_char,
@@ -326,8 +370,9 @@ unsafe fn prepare_constant<T: Default>(
             ensure!(!out.is_null(), "missing preparation output");
             out.write(T::default());
             let (header, parent, target) = parse_job(header76, parent108, target_le32)?;
-            let (attempt, meta) =
-                ConstantAttempt::prepare(header, parent, target, nonce, m, n, k, h, w, poshalf)?;
+            let (attempt, meta) = ConstantAttempt::prepare(
+                header, parent, target, nonce, m, n, k, h, w, poshalf, builder,
+            )?;
             out.write(select(meta));
             Ok(Box::into_raw(Box::new(attempt)))
         })

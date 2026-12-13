@@ -50,6 +50,13 @@ CpFp8ConstantAttempt *cp_fp8_prepare_poshalf(const uint8_t *header76, const uint
                                             const uint8_t *target_le32, uint64_t nonce,
                                             uint32_t m, uint32_t n, uint32_t k, uint32_t h, uint32_t w,
                                             CpFp8HalfPrepInput *out, char *err, size_t cap);
+/* The optional accelerator supplies the immutable values and scales trees.
+ * The Rust worker retains their hashes for proof openings and nonce updates. */
+CpFp8ConstantAttempt *cp_fp8_prepare_resident(const uint8_t *header76, const uint8_t *parent108,
+                                              const uint8_t *target_le32, uint64_t nonce,
+                                              uint32_t m, uint32_t n, uint32_t k, uint32_t h, uint32_t w,
+                                              int poshalf, CpFp8BuildCommitment build_commitment, int device,
+                                              CpFp8HalfPrepInput *out, char *err, size_t cap);
 int cp_fp8_prove_constant(CpFp8ConstantAttempt *attempt, uint32_t row, uint32_t col,
                           const uint8_t gpu_digest[32], const uint8_t **proof, size_t *len,
                           char *err, size_t cap);

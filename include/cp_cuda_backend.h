@@ -32,7 +32,7 @@
 #include "cp_util.h"
 
 /* Raise on any change to either table. */
-#define CP_CUDA_BACKEND_ABI 8
+#define CP_CUDA_BACKEND_ABI 9
 /* extern "C" const CpCudaBackendApi* cp_cuda_backend_open(const CpCudaHostApi* host): nullptr if
  * host has another abi or size. */
 #define CP_CUDA_BACKEND_OPEN "cp_cuda_backend_open"

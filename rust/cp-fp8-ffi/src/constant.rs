@@ -1,5 +1,5 @@
 use super::attempt::{job_params, verify_ticket};
-use super::constant_tree::{Patch, Pattern, Tree, TAIL};
+use super::constant_tree::{Patch, Pattern, Tree, TreeBuilder, TAIL};
 use super::{CpFp8HalfPrepInput, CpFp8PrepInput};
 use anyhow::{ensure, Result};
 use primitive_types::U256;
@@ -34,7 +34,12 @@ thread_local! {
 }
 
 impl Planes {
-    fn cached(shape: Shape, is_b: bool, params: &JobParams) -> Result<Arc<Self>> {
+    fn cached(
+        shape: Shape,
+        is_b: bool,
+        params: &JobParams,
+        builder: Option<&TreeBuilder>,
+    ) -> Result<Arc<Self>> {
         let slot = if is_b { &BASE_B } else { &BASE_A };
         if let Some(hit) = slot.with_borrow(|s| s.as_ref().filter(|p| p.shape == shape).cloned()) {
             return Ok(hit);
@@ -56,8 +61,12 @@ impl Planes {
             params.common.r as usize,
             shape.poshalf,
         )?;
-        let values = Tree::build(shape.key, size, pattern);
-        let scales = Tree::build(shape.key, size / BLOCK_SIZE * 2, Pattern::UnitScales);
+        let build = |bytes, pattern| match builder {
+            Some(builder) => builder.build(shape.key, bytes, pattern),
+            None => Ok(Tree::build(shape.key, bytes, pattern)),
+        };
+        let values = build(size, pattern)?;
+        let scales = build(size / BLOCK_SIZE * 2, Pattern::UnitScales)?;
         let digest = operand_digest_fp10(&values.root(None), &scales.root(None), &shape.key);
         let planes = Arc::new(Self {
             shape,
@@ -95,6 +104,7 @@ impl ConstantAttempt {
         h: u32,
         w: u32,
         poshalf: bool,
+        builder: Option<&TreeBuilder>,
     ) -> Result<(Self, CpFp8HalfPrepInput)> {
         ensure!(
             h != 0 && w != 0 && m >= h && n >= w,
@@ -115,6 +125,7 @@ impl ConstantAttempt {
             },
             false,
             &params,
+            builder,
         )?;
         let b = Planes::cached(
             Shape {
@@ -126,6 +137,7 @@ impl ConstantAttempt {
             },
             true,
             &params,
+            builder,
         )?;
         // Last 32 entries of the unscanned A row carry this attempt's entropy. The
         // preceding signal and all BF16 unit scales are shared by immutable base trees.
@@ -276,6 +288,7 @@ mod tests {
                 16,
                 16,
                 positive,
+                None,
             )
             .unwrap()
         };
@@ -343,6 +356,7 @@ mod tests {
                         16,
                         16,
                         poshalf,
+                        None,
                     )
                     .unwrap();
                     if job == 0 && nonce == 0 {
@@ -392,9 +406,10 @@ mod tests {
     fn zero_signal_tickets_match_rust_replay_and_verify_the_original_header() {
         let (header, parent) = mock_headers();
         let prepare = |nonce, m, n, target| {
-            let (attempt, meta) =
-                ConstantAttempt::prepare(header, parent, target, nonce, m, n, 1024, 16, 128, false)
-                    .unwrap();
+            let (attempt, meta) = ConstantAttempt::prepare(
+                header, parent, target, nonce, m, n, 1024, 16, 128, false, None,
+            )
+            .unwrap();
             (attempt, meta.base)
         };
         let (mut first, meta) = prepare(3, 32, 256, None);

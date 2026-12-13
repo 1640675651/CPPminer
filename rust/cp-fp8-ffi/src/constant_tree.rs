@@ -1,6 +1,8 @@
 //! BLAKE3 plane committed to generated constant bytes. The per-attempt patch changes
 //! only the final values leaf and its path. Existing attempts keep their own patch.
+use anyhow::{bail, Result};
 use pearl_blake3::{Blake3Hasher, MerkleProof};
+use std::ffi::{c_char, c_int, CStr};
 use zk_pow::v2::ffi::plain_proof::MatrixMerkleProof;
 use zk_pow::v4::api::primitives::Hash256;
 
@@ -38,6 +40,80 @@ impl Pattern {
             }
         }
         data
+    }
+}
+
+// C ABI shared with CpFp8BuildCommitment in cp_fp8_prep.h.
+pub type BuildCommitment = unsafe extern "C" fn(
+    device: c_int,
+    key: *const u8,
+    bytes: usize,
+    k: u32,
+    pattern: u32,
+    nodes: *mut u8,
+    node_count: usize,
+    error: *mut c_char,
+    error_size: usize,
+) -> c_int;
+
+pub struct TreeBuilder {
+    pub build: BuildCommitment,
+    pub device: c_int,
+}
+
+impl TreeBuilder {
+    pub fn build(&self, key: Hash256, bytes: usize, pattern: Pattern) -> Result<Tree> {
+        // Same level order and odd-node promotion as Tree::build.
+        let widths: Vec<usize> = std::iter::successors(Some(bytes.div_ceil(LEAF)), |&n| {
+            (n > 1).then_some(n.div_ceil(2))
+        })
+        .collect();
+        let mut hashes = vec![[0; 32]; widths.iter().sum()];
+        let (kind, k) = match pattern {
+            Pattern::Zero => (0, 0),
+            Pattern::UnitScales => (1, 0),
+            Pattern::PositiveHalf { k, second } => (if second { 3 } else { 2 }, k as u32),
+        };
+        let mut error = [0 as c_char; 256];
+        let status = unsafe {
+            (self.build)(
+                self.device,
+                key.as_ptr(),
+                bytes,
+                k,
+                kind,
+                hashes.as_mut_ptr().cast(),
+                hashes.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 1 {
+            // CP_FP8_COMMIT_USE_CPU (device scratch allocation failed).
+            drop(hashes);
+            return Ok(Tree::build(key, bytes, pattern));
+        }
+        if status != 0 {
+            error[255] = 0;
+            let message = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+            bail!("accelerated FP8 commitment failed: {message}");
+        }
+
+        let mut pending = hashes.as_slice();
+        let layers = widths
+            .into_iter()
+            .map(|width| {
+                let (layer, rest) = pending.split_at(width);
+                pending = rest;
+                layer.to_vec()
+            })
+            .collect();
+        Ok(Tree {
+            key,
+            bytes,
+            pattern,
+            layers,
+        })
     }
 }
 

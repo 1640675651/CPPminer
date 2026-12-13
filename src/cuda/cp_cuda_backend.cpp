@@ -32,12 +32,17 @@ const uint8_t* cp_cuda_host_seed_label_a;
 #if defined(CP_FP8_SM120)
 static const CpFp8CudaOps fp8_ops = {
     &cp_fp8_cuda_create, &cp_fp8_cuda_prepare, &cp_fp8_cuda_scan_prepared, &cp_fp8_cuda_destroy,
-    &cp_fp8_cuda_prepare_poshalf
+    &cp_fp8_cuda_prepare_poshalf, &cp_fp8_cuda_build_commitment
 };
 #endif
 
 #ifdef CP_FP8_INTEGER
 extern const CpFp8CudaOps cp_fp8_integer_ops;
+static const CpFp8CudaOps fp8_integer_ops = [] {
+    CpFp8CudaOps ops = cp_fp8_integer_ops;
+    ops.build_commitment = cp_fp8_cuda_build_commitment;
+    return ops;
+}();
 #endif
 
 static const CpCudaBackendApi g_api = {
@@ -84,7 +89,7 @@ static const CpCudaBackendApi g_api = {
 #endif
     &cp_gpu_onchip_8x20_supported,
 #ifdef CP_FP8_INTEGER
-    &cp_fp8_integer_ops,
+    &fp8_integer_ops,
 #else
     nullptr,
 #endif

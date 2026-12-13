@@ -336,4 +336,4 @@ int scan_integer(CpFp8CudaPrepared* state, unsigned h, unsigned w, const uint8_t
 } // namespace
 
 extern const CpFp8CudaOps cp_fp8_integer_ops = {create_integer, prepare_zero, scan_integer, destroy_integer,
-                                                prepare_half};
+                                                prepare_half, nullptr};
