@@ -73,6 +73,19 @@ Produces `cppminer.exe` in the repo root (plus `cppminer_cudaN.dll` with Cuda, `
 
 To build both CUDA backend libraries (GTX 10 through RTX 50 on CUDA 12 and 13 drivers), see [CUDA runtime](cuda.md#cuda-runtime).
 
+### CUDA build customizations for MSBuild
+
+`build.ps1` builds the CUDA backend with Ninja and invokes the selected toolkit's `nvcc.exe` directly. If you build a Visual Studio project with standalone Visual Studio 2022 Build Tools, the CUDA installer may leave the MSBuild customizations missing.
+
+If MSBuild reports missing CUDA `.props` or `.targets` files, copy all files from the toolkit's `extras\visual_studio_integration\MSBuildExtensions` directory into `MSBuild\Microsoft\VC\v170\BuildCustomizations` under the Build Tools installation. This example uses CUDA 12.6 and Build Tools installed under `Program Files (x86)`.
+
+```text
+C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\extras\visual_studio_integration\MSBuildExtensions\
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Microsoft\VC\v170\BuildCustomizations\
+```
+
+Substitute your installed CUDA Toolkit version and the actual Build Tools installation directory. Use the customization files that match the selected CUDA Toolkit. See the [NVIDIA Windows CUDA installation guide](https://docs.nvidia.com/cuda/archive/12.6.2/cuda-installation-guide-microsoft-windows/index.html#compiling-cuda-programs).
+
 ## Build (*nix)
 ```bash
 ./build.sh --backend cpu,opencl,onednn,cuda
