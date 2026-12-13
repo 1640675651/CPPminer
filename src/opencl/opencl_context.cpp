@@ -1,6 +1,7 @@
 #include "opencl_context.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -432,7 +433,7 @@ void OpenClContext::dump_program_binary_(cl_program prog) {
     if (!dump_path || !dump_path[0] || !prog) {
         return;
     }
-    static int dump_index = 0;
+    static std::atomic<unsigned> dump_index{0};
     size_t bin_size = 0;
     if (clGetProgramInfo(prog, CL_PROGRAM_BINARY_SIZES, sizeof(bin_size), &bin_size, nullptr) !=
                 CL_SUCCESS ||
@@ -445,10 +446,10 @@ void OpenClContext::dump_program_binary_(cl_program prog) {
         return;
     }
     std::string path = dump_path;
-    if (dump_index > 0) {
-        path += "." + std::to_string(dump_index);
+    const unsigned index = dump_index.fetch_add(1, std::memory_order_relaxed);
+    if (index > 0) {
+        path += "." + std::to_string(index);
     }
-    ++dump_index;
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char *>(bin.data()),
               static_cast<std::streamsize>(bin.size()));
