@@ -96,7 +96,7 @@ static void print_usage(void)
     printf("  --ocl-macro MxN    OpenCL macro block: 64x64 or 128x128 (default 128x128)\n");
     printf("  --ocl-issue MODE   OpenCL GEMM issue: auto (default), broadcast, or packed\n");
     printf("  --ocl-dot MODE     OpenCL dot backend: auto (default), sudot, sdot4, khr,\n");
-    printf("                     force-khr, asm, or off\n");
+    printf("                     force-khr, asm, wmma, or off\n");
     printf("  --ocl-cpm-type T   OpenCL scalar (no int8 dot) MAC: auto (default), float, int,\n");
     printf("                     or mad24 (auto = mad24 on AMD GCN gfx6-8, else float)\n");
     printf("  --ocl-lds on|off   OpenCL stage A/B in local memory (default off)\n");
@@ -370,9 +370,11 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
                 o->ocl_dot_policy = 5;
             } else if(!strcmp(v, "khr") || !strcmp(v, "dpi")){
                 o->ocl_dot_policy = 6;
+            } else if(!strcmp(v, "wmma")){
+                o->ocl_dot_policy = 7;
             } else {
                 fprintf(stderr,
-                        "invalid --ocl-dot %s (expected auto, sudot, sdot4, khr, force-khr, asm, or off)\n",
+                        "invalid --ocl-dot %s (expected auto, sudot, sdot4, khr, force-khr, asm, wmma, or off)\n",
                         v);
                 return 1;
             }

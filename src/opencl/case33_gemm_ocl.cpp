@@ -220,15 +220,15 @@ std::vector<Case32OclDotBackend> select_dot_backends(Case32OclDotPolicy policy, 
         return out;
     case Case32OclDotPolicy::Auto:
     default:
-        /* AMD: WMMA on gfx11 (RDNA3: ~1.7x sudot4 on a 780M, verified bit-exact) →
-         * sudot4 (RDNA3) → sdot4 (GFX9/RDNA2) → KHR if advertised → scalar.
-         * gfx12 WMMA stays opt-in (--ocl-dot wmma) until its lane layout is
-         * confirmed on hardware. WMMA refuses non-8x16 tiles / LDS staging, so
-         * those configurations fall through to sudot4.
+        /* AMD: WMMA on gfx11 (RDNA3: ~1.7x sudot4 on a 780M, verified bit-exact) and
+         * gfx12 (RDNA4: lane layout checked by a self-test at start-up, see build_kernel_)
+         * → sudot4 (RDNA3/4) → sdot4 (GFX9/RDNA2) → KHR if advertised → scalar.
+         * WMMA refuses non-8x16 tiles / LDS staging, so those configurations fall
+         * through to sudot4.
          * Intel/NVIDIA/other: KHR if advertised → scalar.
          * Asm stays opt-in via PinAsm only. */
         if (vendor_amd) {
-            if (wmma_arch == 11) {
+            if (wmma_arch == 11 || wmma_arch == 12) {
                 push_unique(B::Wmma);
             }
             push_unique(B::Sudot4);
@@ -347,8 +347,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         const char *label = gcn ? "scalar mad24 (no int8 dot)"
                                 : dot_backend_label(backend, issue_mode_, cpm_int);
 
+        /* CP_OCL_WMMA_EMU=11|12: build the WMMA path for that arch with the instruction and
+           ds_swizzle emulated in LDS, on any OpenCL device (a correctness test of the WMMA
+           kernel without AMD hardware; slow). */
+        int wmma_emu = 0;
+        if (const char *e = std::getenv("CP_OCL_WMMA_EMU")) {
+            const int v = std::atoi(e);
+            wmma_emu = (v == 11 || v == 12) ? v : 0;
+        }
         if (use_wmma) {
-            wmma_arch_ = amd_wmma_arch(ocl_.device_name);
+            wmma_arch_ = wmma_emu ? wmma_emu : amd_wmma_arch(ocl_.device_name);
             if (wmma_arch_ == 0) {
                 std::snprintf(dpi_status_, sizeof(dpi_status_),
                               "%s: refused on '%s' (needs gfx11xx or gfx12xx)", label,
@@ -364,9 +372,30 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                 std::fprintf(stderr, "[ocl] %s\n", dpi_status_);
                 return false;
             }
-            wmma_g12_ksplit_ = 0;
+            /* gfx12 A/B k mapping: AMD's RDNA4 guide gives every data type one layout,
+               8 consecutive k per lane (half h: k 8h..8h+7), i.e. ksplit=1. The start-up
+               self-test checks the selected layout. */
+            wmma_g12_ksplit_ = 1;
             if (const char *ks = std::getenv("CP_OCL_WMMA_G12_KSPLIT")) {
-                wmma_g12_ksplit_ = std::atoi(ks) ? 1 : 0;
+                if (ks[0]) {
+                    wmma_g12_ksplit_ = std::atoi(ks) ? 1 : 0;
+                }
+            }
+            /* Wave sub-tile width: 64 (64x64, 4 waves per 128x128 block) or 32 (64x32, 8 waves,
+               half the accumulator VGPRs). CP_OCL_WMMA_WAVE_N=32 selects the narrow one. */
+            wmma_wave_n_ = 64;
+            if (const char *wn = std::getenv("CP_OCL_WMMA_WAVE_N")) {
+                if (wn[0] && std::atoi(wn) == 32) {
+                    wmma_wave_n_ = 32;
+                }
+            }
+            wmma_wg_size_ = (case32::kMacroM / 64) * (case32::kMacroN / wmma_wave_n_) * 32;
+            if (static_cast<size_t>(wmma_wg_size_) > ocl_.max_work_group_size) {
+                std::fprintf(stderr, "[ocl] WMMA 64x%d wave tile needs %d WIs per group (device max %zu); "
+                                     "using 64x64\n",
+                             wmma_wave_n_, wmma_wg_size_, ocl_.max_work_group_size);
+                wmma_wave_n_ = 64;
+                wmma_wg_size_ = (case32::kMacroM / 64) * (case32::kMacroN / 64) * 32;
             }
         }
 
@@ -384,8 +413,10 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                       std::to_string(case32::wi_row_major() ? 1 : 0);
         build_opts += use_lds_ ? " -DCASE32_USE_LDS=1" : " -DCASE32_USE_LDS=0";
         build_opts += double_buffer_ ? " -DCASE32_PIPELINE=1" : " -DCASE32_PIPELINE=0";
-        if (reqd_wg_size_ > 0) {
-            build_opts += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg_size_);
+        /* WMMA launches its own work-group shape (waves x 32). */
+        const int reqd_wg = use_wmma ? wmma_wg_size_ : reqd_wg_size_;
+        if (reqd_wg > 0) {
+            build_opts += " -DCASE32_REQD_WG=" + std::to_string(reqd_wg);
         }
         if (const64_) {
             build_opts += " -DCASE32_UNSIGNED=1";   /* constant-64 operands: u8 dot forms */
@@ -423,9 +454,20 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             build_opts += " -DCASE32_WMMA=" + std::to_string(wmma_arch_);
             build_opts += " -DCASE32_WMMA_G12_KSPLIT=" + std::to_string(wmma_g12_ksplit_);
             const char *pipe = std::getenv("CP_OCL_WMMA_PIPELINE");
-            /* Default on (+5-8% on gfx1103, same VGPRs); CP_OCL_WMMA_PIPELINE=0 disables. */
-            wmma_pipeline_ = (pipe && pipe[0] && std::atoi(pipe) == 0) ? 0 : 1;
+            /* Register double buffer of the step operands: on for gfx11 (+5-8% on gfx1103, same
+               VGPRs), off for gfx12 (R9700: 88.5 vs 70.9 TMAC/s without it; the fully unrolled
+               pipelined k loop spills). CP_OCL_WMMA_PIPELINE=0/1 overrides. */
+            wmma_pipeline_ = wmma_arch_ == 12 ? 0 : 1;
+            if (pipe && pipe[0]) {
+                wmma_pipeline_ = std::atoi(pipe) != 0 ? 1 : 0;
+            }
             build_opts += " -DCASE32_WMMA_PIPELINE=" + std::to_string(wmma_pipeline_);
+            if (wmma_wave_n_ != 64) {
+                build_opts += " -DCASE32_WMMA_WAVE_COLS=" + std::to_string(wmma_wave_n_);
+            }
+            if (wmma_emu) {
+                build_opts += " -DCASE32_WMMA_EMU=1";
+            }
         } else if (use_sudot) {
             build_opts += " -DCASE32_USE_BUILTIN_SUDOT4=1";
         } else if (use_asm) {
@@ -437,6 +479,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                 build_opts += " -DCASE32_FORCE_DPI=1";
             } else {
                 build_opts += " -Dcl_khr_integer_dot_product";
+            }
+        }
+        /* CP_OCL_EXTRA_OPTS: appended to the GEMM kernel build options, to try kernel
+           variants (e.g. "-DCASE32_WMMA_KUNROLL=2") without rebuilding the miner. */
+        if (const char *x = std::getenv("CP_OCL_EXTRA_OPTS")) {
+            if (x[0]) {
+                build_opts += " ";
+                build_opts += x;
+                std::printf("[ocl] extra GEMM kernel options: %s\n", x);
+                std::fflush(stdout);
             }
         }
 
@@ -526,15 +578,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         }
         if (use_wmma) {
             const char *st = std::getenv("CP_OCL_WMMA_SELFTEST");
-            if (st && st[0] && std::strcmp(st, "0") != 0 && !run_wmma_selftest_()) {
+            const bool want_test = (st && st[0] && std::strcmp(st, "0") != 0) || wmma_arch_ == 12;
+            if (want_test && !run_wmma_selftest_()) {
                 std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: SELF-TEST FAILED", label);
                 return false;
             }
-            char wl[96];
-            std::snprintf(wl, sizeof(wl), "%s (gfx%d layout%s%s)", label, wmma_arch_,
+            char wl[160];
+            std::snprintf(wl, sizeof(wl), "%s (gfx%d layout%s%s, wave 64x%d, %d WIs)", label, wmma_arch_,
                           wmma_arch_ == 12 ? (wmma_g12_ksplit_ ? ", ksplit=1" : ", ksplit=0")
                                            : "",
-                          wmma_pipeline_ ? ", pipelined" : "");
+                          wmma_pipeline_ ? ", pipelined" : "", wmma_wave_n_, wmma_wg_size_);
             return adopt_kernel(wl);
         }
         return adopt_kernel(label);
@@ -605,8 +658,8 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
 
 /* CP_OCL_WMMA_SELFTEST=1: one wave multiplies known 16x16 int8 matrices through the
    kernel's own operand/accumulator layout helpers and compares with a scalar loop; it
-   also checks the milestone reduce-scatter and the hash-tile split of D. On gfx12 both
-   candidate A/B k mappings are tried, so one run tells which one the hardware uses. */
+   also checks the milestone reduce-scatter and the hash-tile split of D for the
+   compiled layout. */
 bool Case33GemmOcl::run_wmma_selftest_() {
     cl_kernel k = ocl_.create_kernel("case33_wmma_selftest");
     if (!k) {
@@ -645,75 +698,75 @@ bool Case33GemmOcl::run_wmma_selftest_() {
             (m < 8 ? top_ref : bot_ref) ^= static_cast<uint32_t>(acc);
         }
     }
-    uint32_t rs_ref[32] = {};
-    for (uint32_t l = 0; l < 32; ++l) {
-        for (uint32_t t = 0; t < 32; ++t) {
-            rs_ref[t] ^= (l * 2654435761u + t * 2246822519u) ^ ((l + 1u) * (t + 3u));
-        }
-    }
-
     cl_mem a_buf = ocl_.alloc_buffer(sizeof(a), CL_MEM_READ_ONLY);
     cl_mem b_buf = ocl_.alloc_buffer(sizeof(b), CL_MEM_READ_ONLY);
     cl_mem c_buf = ocl_.alloc_buffer(sizeof(c), CL_MEM_READ_ONLY);
     cl_mem d_buf = ocl_.alloc_buffer(sizeof(d_ref), CL_MEM_READ_WRITE);
-    cl_mem w_buf = ocl_.alloc_buffer(34 * sizeof(uint32_t), CL_MEM_READ_WRITE);
+    cl_mem w_buf = ocl_.alloc_buffer(36 * sizeof(uint32_t), CL_MEM_READ_WRITE);
     bool pass_compiled = false;
     bool io_ok = a_buf && b_buf && c_buf && d_buf && w_buf &&
                  ocl_.write_buffer(a_buf, a, sizeof(a)) && ocl_.write_buffer(b_buf, b, sizeof(b)) &&
                  ocl_.write_buffer(c_buf, c, sizeof(c));
-    const int variants = wmma_arch_ == 12 ? 2 : 1;
-    for (int v = 0; io_ok && v < variants; ++v) {
+    const int v = wmma_arch_ == 12 ? wmma_g12_ksplit_ : 0;
+    if (io_ok) {
         cl_int err = CL_SUCCESS;
         err |= clSetKernelArg(k, 0, sizeof(cl_mem), &a_buf);
         err |= clSetKernelArg(k, 1, sizeof(cl_mem), &b_buf);
         err |= clSetKernelArg(k, 2, sizeof(cl_mem), &c_buf);
         err |= clSetKernelArg(k, 3, sizeof(cl_mem), &d_buf);
         err |= clSetKernelArg(k, 4, sizeof(cl_mem), &w_buf);
-        err |= clSetKernelArg(k, 5, sizeof(int), &v);
         const size_t gsz = 32;
         if (err == CL_SUCCESS) {
             err = clEnqueueNDRangeKernel(ocl_.queue, k, 1, nullptr, &gsz, &gsz, 0, nullptr,
                                          nullptr);
         }
-        int32_t d[256];
-        uint32_t w[34];
+        int32_t d[256] = {};
+        uint32_t w[36] = {};
         if (err != CL_SUCCESS || clFinish(ocl_.queue) != CL_SUCCESS ||
             !ocl_.read_buffer(d_buf, d, sizeof(d)) || !ocl_.read_buffer(w_buf, w, sizeof(w))) {
             std::fprintf(stderr, "[ocl] WMMA self-test: launch failed (%s)\n",
                          OpenClContext::error_string(err).c_str());
             io_ok = false;
-            break;
-        }
-        int bad_d = 0;
-        int first_bad = -1;
-        for (int i = 0; i < 256; ++i) {
-            if (d[i] != d_ref[i]) {
-                if (first_bad < 0) {
-                    first_bad = i;
+        } else {
+            int bad_d = 0;
+            int first_bad = -1;
+            for (int i = 0; i < 256; ++i) {
+                if (d[i] != d_ref[i]) {
+                    if (first_bad < 0) {
+                        first_bad = i;
+                    }
+                    ++bad_d;
                 }
-                ++bad_d;
             }
-        }
-        int bad_rs = 0;
-        for (int t = 0; t < 32; ++t) {
-            bad_rs += w[t] != rs_ref[t];
-        }
-        const bool tiles_ok = w[32] == top_ref && w[33] == bot_ref;
-        const bool pass = bad_d == 0 && bad_rs == 0 && tiles_ok;
-        const char *name = wmma_arch_ == 12 ? (v ? "ksplit=1 (k 8h..8h+7)"
-                                                  : "ksplit=0 (k 4h.., 8+4h..)")
-                                            : "(k 0..15 per lane, halves duplicated)";
-        std::printf("[ocl] WMMA self-test gfx%d %s: %s (D %d/256 wrong, reduce-scatter %d/32 "
-                    "wrong, hash-tile split %s)\n",
-                    wmma_arch_, name, pass ? "PASS" : "FAIL", bad_d, bad_rs,
-                    tiles_ok ? "ok" : "WRONG");
-        if (first_bad >= 0) {
-            std::printf("[ocl]   first wrong D[%d][%d] = %d, expected %d\n", first_bad / 16,
-                        first_bad % 16, d[first_bad], d_ref[first_bad]);
-        }
-        const int compiled = wmma_arch_ == 12 ? wmma_g12_ksplit_ : 0;
-        if (v == compiled) {
-            pass_compiled = pass;
+            const bool half_wave = w[34] == 16 && w[35] == 32;
+            const bool full_wave = w[34] == 32 && (w[35] == 16 || w[35] == 32);
+            int bad_rs = 32;
+            if (half_wave || full_wave) {
+                bad_rs = 0;
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    const uint32_t t = lane % w[35];
+                    const uint32_t first = half_wave ? lane & 16u : 0;
+                    uint32_t ref = 0;
+                    for (uint32_t l = first; l < first + w[34]; ++l) {
+                        ref ^= (l * 2654435761u + t * 2246822519u) ^ ((l + 1u) * (t + 3u));
+                    }
+                    bad_rs += w[lane] != ref;
+                }
+            }
+            const bool tiles_ok = w[32] == top_ref && w[33] == bot_ref;
+            const bool pass = bad_d == 0 && bad_rs == 0 && tiles_ok;
+            const char *name = wmma_arch_ == 12 ? (v ? "ksplit=1 (k 8h..8h+7)"
+                                                      : "ksplit=0 (k 4h.., 8+4h..)")
+                                                : "(k 0..15 per lane, halves duplicated)";
+            std::printf("[ocl] WMMA self-test gfx%d %s: %s (D %d/256 wrong, reduce-scatter %d/32 "
+                        "wrong, hash-tile split %s)\n",
+                        wmma_arch_, name, pass ? "PASS" : "FAIL", bad_d, bad_rs,
+                        tiles_ok ? "ok" : "WRONG");
+            if (first_bad >= 0) {
+                std::printf("[ocl]   first wrong D[%d][%d] = %d, expected %d\n", first_bad / 16,
+                            first_bad % 16, d[first_bad], d_ref[first_bad]);
+            }
+            pass_compiled = io_ok && pass;
         }
     }
     std::printf("[ocl] WMMA self-test: %s\n", io_ok && pass_compiled ? "PASS" : "FAIL");
@@ -985,6 +1038,7 @@ bool Case33GemmOcl::run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_
     }
 
     int slice_m = micro_m;
+    const bool wmma = adopted_backend_ == Case32OclDotBackend::Wmma;
     if (reqd_wg_size_ > 0) {
         /* Compiled with reqd_work_group_size(kMacroWorkItems): launch exactly that. */
         if (reqd_wg_size_ != case32::kMacroWorkItems) {
@@ -1033,7 +1087,8 @@ bool Case33GemmOcl::run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_
         const int micro_m_begin = m0;
         const int micro_m_count = (m0 + slice_m <= micro_m) ? slice_m : (micro_m - m0);
         const size_t local =
-                static_cast<size_t>(micro_m_count) * static_cast<size_t>(micro_n);
+                wmma ? static_cast<size_t>(wmma_wg_size_)
+                     : static_cast<size_t>(micro_m_count) * static_cast<size_t>(micro_n);
         const size_t global = static_cast<size_t>(batch_count) * local;
 
         err = CL_SUCCESS;

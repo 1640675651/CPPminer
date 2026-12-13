@@ -925,17 +925,19 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
  *
  * gfx12 wave32 V_WMMA_I32_16X16X16_IU8 (A, B: 2 VGPRs; C, D: 8 VGPRs), h = l/16:
  *   A: lane l holds row m = l%16, no duplication across the halves.
- *      CASE32_WMMA_G12_KSPLIT=0 (default, RDNA4 ISA guide):
+ *      CASE32_WMMA_G12_KSPLIT=1 (default; AMD's RDNA4 WMMA guide: one layout for every
+ *      data type, 8 consecutive k per lane):
+ *          VGPR0 = k 8h..8h+3, VGPR1 = k 8h+4..8h+7
+ *      CASE32_WMMA_G12_KSPLIT=0 (alternative):
  *          VGPR0 = k 4h..4h+3, VGPR1 = k 8+4h..8+4h+3
  *          (lanes 0..15: k 0-3, 8-11; lanes 16..31: k 4-7, 12-15)
- *      CASE32_WMMA_G12_KSPLIT=1 (alternative, for the self-test):
- *          VGPR0 = k 8h..8h+3, VGPR1 = k 8h+4..8h+7
  *   B: same with column n = l%16.
  *   D: VGPR e of lane l = D[e + 8*(l/16)][l%16]:
  *                 lanes 0..15     lanes 16..31
  *        VGPR e   row e           row 8+e
  *      -> lanes 0..15 hold the top hash tile, lanes 16..31 the bottom one.
- *   These gfx12 assumptions are unverified until CP_OCL_WMMA_SELFTEST=1 runs on gfx12.
+ *   At startup case33_wmma_selftest checks the selected k mapping. On failure,
+ *   automatic selection can try another backend.
  *
  * Milestones. Every KR = 128 k the 32 hash-tile words of a wave are formed in two steps:
  * each lane XORs the D elements it owns per hash tile (2 partials per WMMA block, 32 per
@@ -956,7 +958,7 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 #error WMMA path reads the coalesced prepack directly (no LDS staging)
 #endif
 #ifndef CASE32_WMMA_G12_KSPLIT
-#define CASE32_WMMA_G12_KSPLIT 0
+#define CASE32_WMMA_G12_KSPLIT 1
 #endif
 /* 1: register double-buffer the 16-k step operands (host default; CP_OCL_WMMA_PIPELINE=0
    builds the plain load-then-WMMA loop). */
@@ -966,15 +968,54 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 #if CASE32_WMMA_PIPELINE && (KGROUPS % 8) != 0
 #error CASE32_WMMA_PIPELINE needs an even number of 16-k steps per KR panel
 #endif
+/* Unroll of the 16-k step loop inside a KR panel (0 = compiler default, i.e. full). With
+   the full unroll the scheduler hoists the loads of several steps to hide latency and the
+   operands of all of them stay live: 256 VGPRs and scratch spills on gfx12. */
+#ifndef CASE32_WMMA_KUNROLL
+#define CASE32_WMMA_KUNROLL 0
+#endif
+#define WMMA_PRAGMA_(x) _Pragma(#x)
+#define WMMA_UNROLL_(n) WMMA_PRAGMA_(unroll n)
+#if CASE32_WMMA_KUNROLL > 0
+#define WMMA_KLOOP_UNROLL WMMA_UNROLL_(CASE32_WMMA_KUNROLL)
+#else
+#define WMMA_KLOOP_UNROLL
+#endif
 
+/* Wave sub-tile. 64x64 (default): 16 accumulator blocks = 128 VGPRs, 32 hash tiles, one per
+   lane. CASE32_WMMA_WAVE_COLS=32 (host: CP_OCL_WMMA_WAVE_N=32): 64x32, 8 accumulator blocks =
+   64 VGPRs and 16 hash tiles per wave, each held by lanes t and t+16 after the reduce-scatter;
+   a 128x128 macro block is then 8 waves (256 WIs). Frees the VGPRs that LDS staging or a deeper
+   operand buffer needs without spilling. */
 #define WMMA_WAVE_ROWS 64
-#define WMMA_WAVE_COLS 64
+#ifndef CASE32_WMMA_WAVE_COLS
+#define CASE32_WMMA_WAVE_COLS 64
+#endif
+#if CASE32_WMMA_WAVE_COLS != 64 && CASE32_WMMA_WAVE_COLS != 32
+#error CASE32_WMMA_WAVE_COLS must be 64 or 32
+#endif
+#define WMMA_WAVE_COLS CASE32_WMMA_WAVE_COLS
 #define WMMA_BM (WMMA_WAVE_ROWS / 16)
 #define WMMA_BN (WMMA_WAVE_COLS / 16)
+#define WMMA_TILES (WMMA_BM * WMMA_BN * 2) /* 8x16 hash tiles per wave: 32 or 16 */
+/* CASE32_WMMA_G12_HALFRS=1 (gfx12, 64x64 wave tile): tile ownership by lane half, milestone
+   reduce-scatter over 16 lanes (15 exchanges instead of 31). */
+#ifndef CASE32_WMMA_G12_HALFRS
+#define CASE32_WMMA_G12_HALFRS 1
+#endif
+#define WMMA_G12_HALFRS (CASE32_WMMA == 12 && WMMA_TILES == 32 && CASE32_WMMA_G12_HALFRS)
 #define WMMA_WAVES_M (MACRO_M / WMMA_WAVE_ROWS)
 #define WMMA_KG_DW_A (MACRO_KG_STRIP_A / 4) /* dwords between consecutive k-groups */
 #define WMMA_KG_DW_B (MACRO_KG_STRIP_B / 4)
 #define WMMA_KSTEPS (KGROUPS / 4)          /* 16-k WMMA steps per KR panel */
+#define WMMA_WG ((MACRO_M / WMMA_WAVE_ROWS) * (MACRO_N / WMMA_WAVE_COLS) * 32) /* WIs per group */
+#if defined(CASE32_REQD_WG) && CASE32_REQD_WG != WMMA_WG
+#error Use CP_OCL_WMMA_WAVE_N to change the WMMA launch geometry
+#endif
+/* 1: the 16 jackpot words per lane sit in LDS (8 KB per 128-WI group) instead of VGPRs. */
+#ifndef CASE32_WMMA_MSG_LDS
+#define CASE32_WMMA_MSG_LDS 1
+#endif
 
 #if CASE32_WMMA == 11
 typedef int4 wmma_ab;
@@ -982,6 +1023,31 @@ typedef int4 wmma_ab;
 typedef int2 wmma_ab;
 #endif
 typedef int8 wmma_acc;
+
+/* CASE32_WMMA_EMU=1 (host: CP_OCL_WMMA_EMU=11|12): the WMMA instruction and ds_swizzle are
+   emulated through LDS with the same lane layouts, so this whole path (prepack indexing,
+   k mapping, accumulator layout, milestone reduce-scatter, LDS staging) can be checked with
+   --align-test / --verify on any OpenCL device. Slow; for testing only. Every lane of the
+   work-group must make the same calls (they contain barriers). */
+#ifndef CASE32_WMMA_EMU
+#define CASE32_WMMA_EMU 0
+#endif
+#if CASE32_WMMA_EMU
+#define WMMA_EMU_INTS 160 /* per wave: A 16x16 int8 (64), B (64), swizzle (32) */
+#define WMMA_EMU_ARG , __local int *emu
+#define WMMA_EMU_FWD , emu
+#define WMMA_EMU_DECL(wis) __local int wmma_emu_lds_[((wis) / 32) * WMMA_EMU_INTS]
+#define WMMA_EMU_PASS , (wmma_emu_lds_ + ((int)get_local_id(0) >> 5) * WMMA_EMU_INTS)
+inline int wmma_emu_dot4(int a, int b) {
+    return (int)(char)a * (int)(char)b + (int)(char)(a >> 8) * (int)(char)(b >> 8) +
+           (int)(char)(a >> 16) * (int)(char)(b >> 16) + (int)(char)(a >> 24) * (int)(char)(b >> 24);
+}
+#else
+#define WMMA_EMU_ARG
+#define WMMA_EMU_FWD
+#define WMMA_EMU_DECL(wis)
+#define WMMA_EMU_PASS
+#endif
 
 /* k-group offset of the first operand dword of `lane` (0 on gfx11: full k per lane). */
 inline int wmma_lane_kg0(uint lane, int ksplit) {
@@ -1015,6 +1081,53 @@ inline int wmma_c_row(int e, uint lane) {
 #endif
 }
 
+#if CASE32_WMMA_EMU
+/* emu: A/B as [row or column][k-group] dwords in LDS (4 k-groups = 16 k per row). */
+inline wmma_acc wmma_mac(wmma_ab a, wmma_ab b, wmma_acc c, __local int *emu, int ksplit) {
+    const int lane = (int)get_local_id(0) & 31;
+    const int m = lane & 15;
+    const int h = lane >> 4;
+    __local int *ea = emu;
+    __local int *eb = emu + 64;
+#if CASE32_WMMA == 11
+    (void)ksplit;
+    if (h == 0) {
+        ea[m * 4 + 0] = a.s0; ea[m * 4 + 1] = a.s1; ea[m * 4 + 2] = a.s2; ea[m * 4 + 3] = a.s3;
+        eb[m * 4 + 0] = b.s0; eb[m * 4 + 1] = b.s1; eb[m * 4 + 2] = b.s2; eb[m * 4 + 3] = b.s3;
+    }
+#else
+    const int g0 = ksplit ? 2 * h : h;
+    const int g1 = ksplit ? 2 * h + 1 : 2 + h;
+    ea[m * 4 + g0] = a.s0;
+    ea[m * 4 + g1] = a.s1;
+    eb[m * 4 + g0] = b.s0;
+    eb[m * 4 + g1] = b.s1;
+#endif
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int d[8] = {c.s0, c.s1, c.s2, c.s3, c.s4, c.s5, c.s6, c.s7};
+    for (int e = 0; e < 8; ++e) {
+#if CASE32_WMMA == 11
+        const int row = 2 * e + h;
+#else
+        const int row = e + 8 * h;
+#endif
+        for (int q = 0; q < 4; ++q) {
+            d[e] += wmma_emu_dot4(ea[row * 4 + q], eb[m * 4 + q]);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return (wmma_acc)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+}
+inline uint wmma_swz_xor(uint v, uint m, __local int *emu) {
+    const int lane = (int)get_local_id(0) & 31;
+    emu[128 + lane] = as_int(v);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint r = as_uint(emu[128 + (lane ^ (int)m)]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return r;
+}
+#define WMMA_MAC(a, b, c) wmma_mac((a), (b), (c), emu, CASE32_WMMA_G12_KSPLIT)
+#else
 inline wmma_acc wmma_mac(wmma_ab a, wmma_ab b, wmma_acc c) {
 #if CASE32_WMMA == 11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
@@ -1022,6 +1135,8 @@ inline wmma_acc wmma_mac(wmma_ab a, wmma_ab b, wmma_acc c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 #endif
 }
+#define WMMA_MAC(a, b, c) wmma_mac((a), (b), (c))
+#endif
 
 /* This lane's XOR partials of the two 8x16 hash tiles of one 16x16 block. */
 inline void wmma_tile_partials(wmma_acc c, uint lane, uint *top, uint *bot) {
@@ -1039,9 +1154,38 @@ inline void wmma_tile_partials(wmma_acc c, uint lane, uint *top, uint *bot) {
 
 /* ds_swizzle bit-mask mode (offset[15] = 0): and_mask = 0x1f, or_mask = 0, xor_mask = m.
    Works within groups of 32 lanes, i.e. the whole wave32. */
+#if CASE32_WMMA_EMU
+#define WMMA_SWZ_XOR(v, m) wmma_swz_xor((v), (m), emu)
+#else
 #define WMMA_SWZ_XOR(v, m) as_uint(__builtin_amdgcn_ds_swizzle(as_int(v), ((m) << 10) | 0x1f))
+#endif
 /* Reduce-scatter stage over lane bit m: keep the half of p[0..n) whose index bit
    matches the lane bit, send the other half to lane ^ m, XOR in what comes back. */
+/* The halves are picked with a lane mask, not `hi ? p[a] : p[b]`: LLVM turns that select of
+   two elements into one load at a select-ed index, which forces p[] out of registers into
+   scratch (gfx11/gfx12: ~70 scratch ops per milestone). */
+/* CASE32_WMMA_RS_MASK (default: on for gfx12, off for gfx11): lane-mask halves (above) or the
+   per-element select, which measured faster on gfx11 (Radeon 780M: 6.32 vs 6.17 TMAC/s). */
+#ifndef CASE32_WMMA_RS_MASK
+#if CASE32_WMMA == 12
+#define CASE32_WMMA_RS_MASK 1
+#else
+#define CASE32_WMMA_RS_MASK 0
+#endif
+#endif
+#if CASE32_WMMA_RS_MASK
+#define WMMA_RS_STAGE(p, lane, n, m)                                                  \
+    do {                                                                              \
+        const uint hm_ = (((lane) & (m)) != 0u) ? 0xFFFFFFFFu : 0u;                   \
+        _Pragma("unroll") for (int j_ = 0; j_ < (n) / 2; ++j_) {                      \
+            const uint lo_ = (p)[j_];                                                 \
+            const uint up_ = (p)[j_ + (n) / 2];                                       \
+            const uint keep_ = (up_ & hm_) | (lo_ & ~hm_);                            \
+            const uint send_ = (lo_ & hm_) | (up_ & ~hm_);                            \
+            (p)[j_] = keep_ ^ WMMA_SWZ_XOR(send_, m);                                 \
+        }                                                                             \
+    } while (0)
+#else
 #define WMMA_RS_STAGE(p, lane, n, m)                                                  \
     do {                                                                              \
         const int hi_ = ((lane) & (m)) != 0u;                                         \
@@ -1051,10 +1195,11 @@ inline void wmma_tile_partials(wmma_acc c, uint lane, uint *top, uint *bot) {
             (p)[j_] = keep_ ^ WMMA_SWZ_XOR(send_, m);                                 \
         }                                                                             \
     } while (0)
+#endif
 
 /* p[t] (t = 0..31): this lane's partial of word t. Returns XOR over all 32 lanes of
    p[lane], i.e. lane t receives the complete word t. Whole wave must be active. */
-inline uint wmma_reduce_scatter32(uint *p, uint lane) {
+inline uint wmma_reduce_scatter32(uint *p, uint lane WMMA_EMU_ARG) {
     WMMA_RS_STAGE(p, lane, 32, 16);
     WMMA_RS_STAGE(p, lane, 16, 8);
     WMMA_RS_STAGE(p, lane, 8, 4);
@@ -1063,7 +1208,29 @@ inline uint wmma_reduce_scatter32(uint *p, uint lane) {
     return p[0];
 }
 
-/* Operands of one 16-k step (k-groups g..g+3) for the wave's 4 row and 4 column blocks. */
+/* 64x32 wave tile: p[t] (t = 0..15) this lane's partial of word t. Four stages over lane bits
+   8..1 leave lane l with word l%16 summed over the 16 lanes of its half-wave; one exchange with
+   lane l^16 completes it, so lanes t and t+16 both return the full word t (16 swizzles). */
+inline uint wmma_reduce_scatter16(uint *p, uint lane WMMA_EMU_ARG) {
+    WMMA_RS_STAGE(p, lane, 16, 8);
+    WMMA_RS_STAGE(p, lane, 8, 4);
+    WMMA_RS_STAGE(p, lane, 4, 2);
+    WMMA_RS_STAGE(p, lane, 2, 1);
+    return p[0] ^ WMMA_SWZ_XOR(p[0], 16);
+}
+
+/* gfx12 half-wave reduce-scatter (WMMA_G12_HALFRS): p[k] (k = 0..15) this lane's partial of
+   word k of its half-wave. Four stages over lane bits 8..1: lane l returns word l%16 summed
+   over the 16 lanes of its half (15 exchanges). */
+inline uint wmma_reduce_scatter_half16(uint *p, uint lane WMMA_EMU_ARG) {
+    WMMA_RS_STAGE(p, lane, 16, 8);
+    WMMA_RS_STAGE(p, lane, 8, 4);
+    WMMA_RS_STAGE(p, lane, 4, 2);
+    WMMA_RS_STAGE(p, lane, 2, 1);
+    return p[0];
+}
+
+/* Operands of one 16-k step (k-groups g..g+3) for the wave's 4 row and WMMA_BN column blocks. */
 inline void wmma_load_step(__private wmma_ab *a, __private wmma_ab *b, __global const int *a_lane,
                            __global const int *b_lane, int g) {
     #pragma unroll
@@ -1078,13 +1245,113 @@ inline void wmma_load_step(__private wmma_ab *a, __private wmma_ab *b, __global 
     }
 }
 
+/* ---- CASE32_WMMA_LDS=1: operands staged through LDS (double buffered).
+   One 16-k step of a 128x128 macro block needs k-groups g..g+3 of all 128 rows of A and
+   all 128 columns of B: in the coalesced prepack that is one contiguous 2 KB range each
+   (k-group stride = STRIP = MACRO_M dwords). The group loads it with one int4 per WI
+   (MACRO_M / WG of them), stores it to LDS as [k-group][row] with a padded row stride,
+   and every lane then reads its 2 (gfx12) or 4 (gfx11) k-group dwords per block, one
+   ds_load_2addr per block. The next step is fetched before this step's WMMAs, so only
+   the int4s are in flight (no register double buffer of 16 operands). */
+#ifndef CASE32_WMMA_LDS
+#define CASE32_WMMA_LDS 0
+#endif
+#if CASE32_WMMA_LDS && CASE32_WMMA_PIPELINE
+#error Set CP_OCL_WMMA_PIPELINE=0 when using CASE32_WMMA_LDS
+#endif
+#define WMMA_LSTR (MACRO_M + 8)                 /* LDS dwords per k-group row: halves of a wave
+                                                   (k-groups 2 apart) land 16 banks apart */
+#define WMMA_LDS_BUF (4 * WMMA_LSTR)            /* one step of A (or B) */
+/* A step of one operand is MACRO_M int4. With WG <= MACRO_M every WI fetches MACRO_M/WG int4
+   of A and of B; with WG == 2*MACRO_M (64x32 wave tile, 256 WIs) the first MACRO_M WIs (whole
+   waves) fetch A and the rest fetch B, one int4 each. */
+#define WMMA_LDS_SPLIT (WMMA_WG == 2 * MACRO_M)
+#if WMMA_LDS_SPLIT
+#define WMMA_LDS_V4 1
+#else
+#define WMMA_LDS_V4 (MACRO_M / WMMA_WG)         /* int4 per WI per step per operand */
+#endif
+#if CASE32_WMMA_LDS && (WMMA_KG_DW_A != MACRO_M || WMMA_KG_DW_B != MACRO_N || \
+                        (!WMMA_LDS_SPLIT && MACRO_M % WMMA_WG != 0))
+#error CASE32_WMMA_LDS assumes a k-group strip of exactly MACRO_M (MACRO_N) dwords
+#endif
+
+inline void wmma_lds_fetch(__private int4 *na, __private int4 *nb, __global const int4 *a_blk,
+                           __global const int4 *b_blk, int g, int lid) {
+#if WMMA_LDS_SPLIT
+    if (lid < MACRO_M) {
+        na[0] = a_blk[g * (WMMA_KG_DW_A / 4) + lid];
+    } else {
+        nb[0] = b_blk[g * (WMMA_KG_DW_B / 4) + lid - MACRO_M];
+    }
+#else
+    #pragma unroll
+    for (int v = 0; v < WMMA_LDS_V4; ++v) {
+        na[v] = a_blk[g * (WMMA_KG_DW_A / 4) + lid + v * WMMA_WG];
+        nb[v] = b_blk[g * (WMMA_KG_DW_B / 4) + lid + v * WMMA_WG];
+    }
+#endif
+}
+
+inline void wmma_lds_store(__local int *la, __local int *lb, __private const int4 *na,
+                           __private const int4 *nb, int lid) {
+#if WMMA_LDS_SPLIT
+    const int is_b = lid >= MACRO_M;
+    const int d = (is_b ? lid - MACRO_M : lid) * 4; /* dword within the 4 k-group strips */
+    const int q = d / MACRO_M;
+    const int r = d - q * MACRO_M;
+    if (is_b) {
+        *(__local int4 *)(lb + q * WMMA_LSTR + r) = nb[0];
+    } else {
+        *(__local int4 *)(la + q * WMMA_LSTR + r) = na[0];
+    }
+#else
+    #pragma unroll
+    for (int v = 0; v < WMMA_LDS_V4; ++v) {
+        const int d = (lid + v * WMMA_WG) * 4; /* dword within the 4 k-group strips */
+        const int q = d / MACRO_M;
+        const int r = d - q * MACRO_M;
+        *(__local int4 *)(la + q * WMMA_LSTR + r) = na[v];
+        *(__local int4 *)(lb + q * WMMA_LSTR + r) = nb[v];
+    }
+#endif
+}
+
+inline void wmma_lds_operands(__private wmma_ab *a, __private wmma_ab *b, __local const int *la,
+                              __local const int *lb, int wm, int wn, uint lane) {
+    const int m = (int)(lane & 15u);
+#if CASE32_WMMA == 12
+    const int h = (int)(lane >> 4);
+    const int g0 = CASE32_WMMA_G12_KSPLIT ? 2 * h : h;
+    const int g1 = CASE32_WMMA_G12_KSPLIT ? 2 * h + 1 : 2 + h;
+#endif
+    #pragma unroll
+    for (int bi = 0; bi < WMMA_BM; ++bi) {
+        const int r = wm * WMMA_WAVE_ROWS + bi * 16 + m;
+#if CASE32_WMMA == 11
+        a[bi] = (int4)(la[r], la[WMMA_LSTR + r], la[2 * WMMA_LSTR + r], la[3 * WMMA_LSTR + r]);
+#else
+        a[bi] = (int2)(la[g0 * WMMA_LSTR + r], la[g1 * WMMA_LSTR + r]);
+#endif
+    }
+    #pragma unroll
+    for (int bj = 0; bj < WMMA_BN; ++bj) {
+        const int c = wn * WMMA_WAVE_COLS + bj * 16 + m;
+#if CASE32_WMMA == 11
+        b[bj] = (int4)(lb[c], lb[WMMA_LSTR + c], lb[2 * WMMA_LSTR + c], lb[3 * WMMA_LSTR + c]);
+#else
+        b[bj] = (int2)(lb[g0 * WMMA_LSTR + c], lb[g1 * WMMA_LSTR + c]);
+#endif
+    }
+}
+
 inline void wmma_mac_step(__private wmma_acc *acc, __private const wmma_ab *a,
-                          __private const wmma_ab *b) {
+                          __private const wmma_ab *b WMMA_EMU_ARG) {
     #pragma unroll
     for (int bi = 0; bi < WMMA_BM; ++bi) {
         #pragma unroll
         for (int bj = 0; bj < WMMA_BN; ++bj) {
-            acc[bi * WMMA_BN + bj] = wmma_mac(a[bi], b[bj], acc[bi * WMMA_BN + bj]);
+            acc[bi * WMMA_BN + bj] = WMMA_MAC(a[bi], b[bj], acc[bi * WMMA_BN + bj]);
         }
     }
 }
@@ -1104,7 +1371,8 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     (void)blocks_per_milestone;
     (void)micro_m_begin;
     (void)micro_m_count;
-    /* All work-items must take part in WMMA. */
+    WMMA_EMU_DECL(WMMA_WG);
+    /* All work-items must take part in WMMA and reach LDS barriers. */
 
     const int mb = mb_begin + (int)get_group_id(0);
     int jm;
@@ -1140,20 +1408,42 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                                                    (size_t)MACRO_KB_BLOCK_B) +
             (wn * WMMA_WAVE_COLS + (int)(lane & 15u)) + kg0 * WMMA_KG_DW_B;
 
-    /* Hash tile owned by this lane after the reduce-scatter: t = bj*8 + bi*2 + half. */
-    const int own_bj = (int)(lane >> 3);
+    /* Hash tile owned by this lane after the reduce-scatter: t = bj*8 + bi*2 + half. With the
+       64x32 wave tile (16 tiles) lanes t and t+16 hold the same tile; only the lower one
+       (`owner`) writes results. */
+#if WMMA_G12_HALFRS
+    /* gfx12 half-wave reduce-scatter: lanes 0..15 own the top tiles, 16..31 the bottom ones;
+       lane l owns block k = l%16 (bj = k/4, bi = k%4) */
+    const int own_bj = (int)((lane >> 2) & 3u);
+    const int own_bi = (int)(lane & 3u);
+    const int own_half = (int)(lane >> 4);
+#else
+    const int own_bj = (int)((lane >> 3) & (uint)(WMMA_BN - 1));
     const int own_bi = (int)((lane >> 1) & 3u);
     const int own_half = (int)(lane & 1u);
+#endif
+    const int owner = WMMA_TILES == 32 || lane < 16u;
     const int hash_row = wm * (WMMA_WAVE_ROWS / MR) + own_bi * 2 + own_half; /* in macro */
     const int hash_col = wn * (WMMA_WAVE_COLS / HASH_NR) + own_bj;            /* in macro */
     const int tr_global = im * MICRO_M + hash_row;
     const int hash_tc_global = jm * HASH_MICRO_N + hash_col;
     const int hash_spatial_id = tr_global * (N / HASH_NR) + hash_tc_global;
 
+#if CASE32_WMMA_MSG_LDS
+    /* Jackpot words live in LDS, word-major so a wave's lanes hit consecutive banks: the
+       128 accumulator VGPRs leave no room for them at the milestone without spills. Each
+       lane touches only its own column, so no barrier is needed. */
+    __local uint msg_lds[PP_JACKPOT_WORDS * WMMA_WG];
+    #pragma unroll
+    for (int i = 0; i < PP_JACKPOT_WORDS; ++i) {
+        msg_lds[i * WMMA_WG + (int)lid] = 0u;
+    }
+#else
     uint msg[PP_JACKPOT_WORDS];
     for (int i = 0; i < PP_JACKPOT_WORDS; ++i) {
         msg[i] = 0u;
     }
+#endif
     wmma_acc acc[WMMA_BM * WMMA_BN];
     #pragma unroll
     for (int i = 0; i < WMMA_BM * WMMA_BN; ++i) {
@@ -1172,29 +1462,90 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     wmma_ab a1[WMMA_BM];
     wmma_ab b1[WMMA_BN];
     wmma_load_step(a0, b0, a_lane, b_lane, 0);
+#elif CASE32_WMMA_LDS
+    (void)a_lane;
+    (void)b_lane;
+    /* int4 arrays: the staging stores are 16-byte vector stores (an int array need not be
+       16-byte aligned) */
+    __local int4 lds_a4[2 * WMMA_LDS_BUF / 4];
+    __local int4 lds_b4[2 * WMMA_LDS_BUF / 4];
+    __local int *lds_a = (__local int *)lds_a4;
+    __local int *lds_b = (__local int *)lds_b4;
+    __global const int4 *a_blk =
+            (__global const int4 *)(a_pre + (size_t)im * (size_t)blocks_k * (size_t)MACRO_KB_BLOCK_A);
+    __global const int4 *b_blk =
+            (__global const int4 *)(b_pre + (size_t)jm * (size_t)blocks_k * (size_t)MACRO_KB_BLOCK_B);
+    const int total_steps = blocks_k * WMMA_KSTEPS;
+    {
+        int4 na[WMMA_LDS_V4];
+        int4 nb[WMMA_LDS_V4];
+        wmma_lds_fetch(na, nb, a_blk, b_blk, 0, (int)lid);
+        wmma_lds_store(lds_a, lds_b, na, nb, (int)lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
 #endif
     for (int ms = 0; ms < blocks_k; ++ms) {
 #if CASE32_WMMA_PIPELINE
         for (int ks = 0; ks < WMMA_KSTEPS; ks += 2) {
             wmma_load_step(a1, b1, a_lane, b_lane, kg_flat + 4);
-            wmma_mac_step(acc, a0, b0);
+            wmma_mac_step(acc, a0, b0 WMMA_EMU_PASS);
             const int kg_n2 = (kg_flat + 8 <= kg_last_step) ? (kg_flat + 8) : kg_last_step;
             wmma_load_step(a0, b0, a_lane, b_lane, kg_n2);
-            wmma_mac_step(acc, a1, b1);
+            wmma_mac_step(acc, a1, b1 WMMA_EMU_PASS);
             kg_flat += 8;
         }
+#elif CASE32_WMMA_LDS
+        WMMA_KLOOP_UNROLL
+        for (int ks = 0; ks < WMMA_KSTEPS; ++ks) {
+            const int s = ms * WMMA_KSTEPS + ks;
+            const int cur = s & 1;
+            const int more = s + 1 < total_steps; /* uniform across the group */
+            int4 na[WMMA_LDS_V4];
+            int4 nb[WMMA_LDS_V4];
+            if (more) {
+                wmma_lds_fetch(na, nb, a_blk, b_blk, (s + 1) * 4, (int)lid);
+            }
+            wmma_ab a[WMMA_BM];
+            wmma_ab b[WMMA_BN];
+            wmma_lds_operands(a, b, lds_a + cur * WMMA_LDS_BUF, lds_b + cur * WMMA_LDS_BUF, wm, wn,
+                              lane);
+            wmma_mac_step(acc, a, b WMMA_EMU_PASS);
+            if (more) {
+                /* buffer cur^1 was last read in step s-1; the barrier ending s-1 freed it */
+                wmma_lds_store(lds_a + (cur ^ 1) * WMMA_LDS_BUF, lds_b + (cur ^ 1) * WMMA_LDS_BUF, na,
+                               nb, (int)lid);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        kg_flat += KGROUPS;
 #else
+        WMMA_KLOOP_UNROLL
         for (int ks = 0; ks < WMMA_KSTEPS; ++ks) {
             wmma_ab a[WMMA_BM];
             wmma_ab b[WMMA_BN];
             wmma_load_step(a, b, a_lane, b_lane, kg_flat);
-            wmma_mac_step(acc, a, b);
+            wmma_mac_step(acc, a, b WMMA_EMU_PASS);
             kg_flat += 4;
         }
 #endif
 
-        /* Milestone (one per KR panel, cumulative C): word of hash tile `lane`. */
-        uint p[32];
+        /* Milestone (one per KR panel, cumulative C): word of hash tile `lane` (% 16). */
+#if WMMA_G12_HALFRS
+        /* gfx12: a lane's 8 accumulator rows all belong to its half's hash tile, so the lane
+           partial of block k is one XOR of the block; the word of tile (k, half) sums over the
+           16 lanes of that half only: 15 exchanges instead of 31. */
+        uint p[16];
+        #pragma unroll
+        for (int bi = 0; bi < WMMA_BM; ++bi) {
+            #pragma unroll
+            for (int bj = 0; bj < WMMA_BN; ++bj) {
+                const wmma_acc c = acc[bi * WMMA_BN + bj];
+                p[bj * 4 + bi] = as_uint(c.s0 ^ c.s1 ^ c.s2 ^ c.s3 ^ c.s4 ^ c.s5 ^ c.s6 ^ c.s7);
+            }
+        }
+        const uint x = wmma_reduce_scatter_half16(p, lane WMMA_EMU_PASS);
+#else
+        uint p[WMMA_TILES];
         #pragma unroll
         for (int bi = 0; bi < WMMA_BM; ++bi) {
             #pragma unroll
@@ -1203,7 +1554,12 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                                    &p[bj * 8 + bi * 2 + 1]);
             }
         }
-        const uint x = wmma_reduce_scatter32(p, lane);
+#if WMMA_TILES == 32
+        const uint x = wmma_reduce_scatter32(p, lane WMMA_EMU_PASS);
+#else
+        const uint x = wmma_reduce_scatter16(p, lane WMMA_EMU_PASS);
+#endif
+#endif /* WMMA_G12_HALFRS */
 
         if (xor_after_milestone) {
             if (fuse_jackpot) {
@@ -1211,7 +1567,15 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                     const int tid = ms % PP_JACKPOT_WORDS;
                     const uint contribution =
                             (ms + PP_JACKPOT_WORDS < num_milestones) ? pp_rotl32(x, PP_LROT) : x;
-                    msg[tid] ^= contribution;
+#if CASE32_WMMA_MSG_LDS
+                    msg_lds[tid * WMMA_WG + (int)lid] ^= contribution;
+#else
+                    /* static indices keep msg[] in VGPRs (msg[tid] would live in scratch) */
+                    #pragma unroll
+                    for (int w = 0; w < PP_JACKPOT_WORDS; ++w) {
+                        msg[w] ^= (w == tid) ? contribution : 0u;
+                    }
+#endif
                 }
             } else {
                 ulong out_idx;
@@ -1224,15 +1588,25 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
                 } else {
                     out_idx = (ulong)ms * (ulong)tile_count + (ulong)hash_spatial_id;
                 }
-                tile_xor[out_idx] = x;
+                if (owner) {
+                    tile_xor[out_idx] = x;
+                }
             }
         }
     }
 
-    if (!fuse_jackpot || !xor_after_milestone || a_key8 == 0 || bound == 0) {
+    /* after the k loop: no barrier follows, the duplicate lanes may leave */
+    if (!owner || !fuse_jackpot || !xor_after_milestone || a_key8 == 0 || bound == 0) {
         return;
     }
 
+#if CASE32_WMMA_MSG_LDS
+    uint msg[PP_JACKPOT_WORDS];
+    #pragma unroll
+    for (int i = 0; i < PP_JACKPOT_WORDS; ++i) {
+        msg[i] = msg_lds[i * WMMA_WG + (int)lid];
+    }
+#endif
     uint digest[8];
     b3_compress64(a_key8, msg, digest);
     if (!digest_beats_target(digest, bound)) {
@@ -1255,10 +1629,13 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
 /* Layout self-test (host: CP_OCL_WMMA_SELFTEST=1), one wave32, using the same helpers as
    the GEMM kernel. a: 16x16 int8 row-major [m][k]; b: [n][k]; c_in, d_out: int32 [m][n].
    words[0..31]: reduce-scatter of a synthetic pattern; words[32], words[33]: the top and
-   bottom 8x16 hash-tile XOR of D via wmma_tile_partials. ksplit: gfx12 A/B k mapping. */
+   bottom 8x16 hash-tile XOR of D via wmma_tile_partials; words[34..35] describe
+   the compiled reducer (lanes per reduction, words per wave). */
 __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
                                    __global const int *c_in, __global int *d_out,
-                                   __global uint *words, int ksplit) {
+                                   __global uint *words) {
+    const int ksplit = CASE32_WMMA_G12_KSPLIT;
+    WMMA_EMU_DECL(32);
     const uint lane = (uint)get_local_id(0) & 31u;
     const int col = (int)(lane & 15u);
     const int kg0 = wmma_lane_kg0(lane, ksplit);
@@ -1274,7 +1651,11 @@ __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
     c.s5 = c_in[wmma_c_row(5, lane) * 16 + col];
     c.s6 = c_in[wmma_c_row(6, lane) * 16 + col];
     c.s7 = c_in[wmma_c_row(7, lane) * 16 + col];
+#if CASE32_WMMA_EMU
+    const wmma_acc d = wmma_mac(av, bv, c WMMA_EMU_PASS, ksplit);
+#else
     const wmma_acc d = wmma_mac(av, bv, c);
+#endif
     d_out[wmma_c_row(0, lane) * 16 + col] = d.s0;
     d_out[wmma_c_row(1, lane) * 16 + col] = d.s1;
     d_out[wmma_c_row(2, lane) * 16 + col] = d.s2;
@@ -1284,12 +1665,29 @@ __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
     d_out[wmma_c_row(6, lane) * 16 + col] = d.s6;
     d_out[wmma_c_row(7, lane) * 16 + col] = d.s7;
 
-    uint p[32];
+#if WMMA_G12_HALFRS
+    const uint word_base = lane & 16u;
+    uint p[16];
+#else
+    const uint word_base = 0;
+    uint p[WMMA_TILES];
+#endif
     #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-        p[t] = (lane * 2654435761u + (uint)t * 2246822519u) ^ ((lane + 1u) * (uint)(t + 3));
+    for (uint t = 0; t < sizeof(p) / sizeof(p[0]); ++t) {
+        const uint word = word_base + t;
+        p[t] = (lane * 2654435761u + word * 2246822519u) ^ ((lane + 1u) * (word + 3u));
     }
-    words[lane] = wmma_reduce_scatter32(p, lane);
+#if WMMA_G12_HALFRS
+    words[lane] = wmma_reduce_scatter_half16(p, lane WMMA_EMU_PASS);
+#elif WMMA_TILES == 32
+    words[lane] = wmma_reduce_scatter32(p, lane WMMA_EMU_PASS);
+#else
+    words[lane] = wmma_reduce_scatter16(p, lane WMMA_EMU_PASS);
+#endif
+    if (lane == 0u) {
+        words[34] = WMMA_G12_HALFRS ? 16u : 32u;
+        words[35] = WMMA_TILES;
+    }
 
     uint q[32];
     #pragma unroll
@@ -1297,7 +1695,7 @@ __kernel void case33_wmma_selftest(__global const int *a, __global const int *b,
         q[t] = 0u;
     }
     wmma_tile_partials(d, lane, &q[0], &q[1]);
-    const uint w = wmma_reduce_scatter32(q, lane);
+    const uint w = wmma_reduce_scatter32(q, lane WMMA_EMU_PASS);
     if (lane < 2u) {
         words[32 + lane] = w;
     }
