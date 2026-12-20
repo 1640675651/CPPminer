@@ -15,6 +15,7 @@ Pick the backend for your hardware with `--backend`:
 | Any GPU with Vulkan, DirectX 12 or Metal | `wgpu` | ✓ | ✓ |
 | Intel Core Ultra NPU | `intel_npu` | ✓ | |
 | Snapdragon phone or board (Hexagon DSP) | `hexagon` | ✓ | |
+| Remote workers: Sophgo SG2002 board NPU, other PCs ([proxy](#remote-workers-proxy)) | `proxy` | ✓ | |
 
 `--algo pearl` is the default; add `--algo quantus` for Quantus. A build only contains the backends it was built with; asking for a missing one stops the miner with an error.
 
@@ -28,7 +29,7 @@ For measured hashrates on each kind of hardware, see [Performance](#performance)
 2. Open `start_pearl.bat` in a text editor and set `WALLET` to your Pearl wallet address (and `WORKER` to a name for this machine, if you like).
 3. Double-click `start_pearl.bat`.
 
-That mines Pearl on the CPU at LuckyPool. For other hardware, run `cppminer.exe` from a terminal in the same folder, or change the `--backend` line in the bat file:
+That mines Pearl on the CPU at LuckyPool. Change the --pool argument for a different pool. For other hardware, run `cppminer.exe` from a terminal in the same folder, or change the `--backend` line in the bat file:
 
 ```bat
 :: NVIDIA GPU
@@ -70,7 +71,7 @@ cppminer --backend opencl --devices 0 --mock  # mine offline until one share, ch
 
 | Option | What it does |
 |--------|--------------|
-| `--backend NAME` | Hardware to mine on: `cpu`, `cuda`, `opencl`, `onednn`, `wgpu`, `intel_npu`, `hexagon` |
+| `--backend NAME` | Hardware to mine on: `cpu`, `cuda`, `opencl`, `onednn`, `wgpu`, `intel_npu`, `hexagon`, `proxy` |
 | `--algo NAME` | `pearl` (default) or `quantus` |
 | `--devices N` | Which GPU to use (from `--list-devices`) |
 | `--list-devices` | Show the devices for the chosen backend and exit |
@@ -83,6 +84,7 @@ cppminer --backend opencl --devices 0 --mock  # mine offline until one share, ch
 | `--api-port N` | Serve hashrate and share stats over HTTP on port N ([details](docs/api.md)) |
 | `--api-bind ADDR` | Address for the stats API (default `127.0.0.1`; `0.0.0.0` to reach it from other machines) |
 | `--mock` | Offline test: mine until one share, verify it and exit |
+| `--proxy-worker HOST:PORT` | Mine as a CPU worker for a `proxy` host ([remote workers](#remote-workers-proxy)) |
 
 Options take `--option VALUE` or `--option=VALUE`. A mistyped option stops the miner before it starts. All options, including GPU tuning: [docs/options.md](docs/options.md).
 
@@ -112,6 +114,39 @@ cppminer_<version>_<suffix>\
 
 The NPU also needs Intel's NPU driver. The first start compiles the NPU program, which takes a while; it is cached in `npu_cache\` for later starts. Details: [src/pearl/intel_npu/README.md](src/pearl/intel_npu/README.md).
 
+## Remote workers (`proxy`)
+
+The `proxy` backend lets other devices mine Pearl for one CPPminer process: a Sophgo SG2002 board (LicheeRV Nano) on its NPU, or other PCs running CPPminer as a worker. The host keeps the pool connection and the wallet, hands each worker attempts to scan, and builds and verifies the proof for every hit before submitting it. Workers never see the pool or the wallet. The pool sees one miner with the combined hashrate. Pearl INT8 only.
+
+Start the host on the PC that has the pool connection:
+
+```sh
+cppminer --backend proxy --pool stratum+tcp://pearl-eu.lproute.com:3360 --wallet YOUR_WALLET --worker rig01
+```
+
+It listens on port 41381 on all interfaces (`--proxy-listen [ADDR:]PORT` changes that) and prints each worker's hashrate every 10 s. The link has no authentication or encryption: keep it on a private network (the board's USB network, your LAN) or tunnel it over SSH.
+
+Another PC as a worker (any CPPminer build with the CPU backend; it needs no pool or wallet):
+
+```sh
+cppminer --proxy-worker HOST_IP:41381 --threads 8
+```
+
+SG2002 board: build `sg2002-worker` ([docs/building.md](docs/building.md#sg2002-worker)), copy it to the board and start it with the PC's address. On the board's USB network the board is usually `10.80.2.1` and the PC `10.80.2.100`:
+
+```sh
+ssh USER@10.80.2.1 mkdir -p /root/pearl-worker
+scp sg2002-worker USER@10.80.2.1:/root/pearl-worker/
+ssh USER@10.80.2.1
+cd /root/pearl-worker
+chmod +x ./sg2002-worker
+LD_LIBRARY_PATH=/usr/bin/lib ./sg2002-worker 10.80.2.100 41381 --m 16384 --n 4096
+```
+
+If the board has no SFTP server, copy with `scp -O`. `--m 16384 --n 4096` is the fastest measured shape on the board. Workers reconnect when the host restarts, and each worker can ask for its own matrix size with `--m` / `--n`. If the PC's firewall blocks the board, tunnel through SSH as shown in [workers/sg2002/README.md](workers/sg2002/README.md), which also has the board-side tests.
+
+To check the setup offline, run the host with `cppminer --backend proxy --mock --mock-diff 28` and connect a worker: the host exits after the first share verifies. All host options and the protocol: [docs/proxy-protocol.md](docs/proxy-protocol.md).
+
 ## Performance
 
 Pearl hashrate at the default matrix size. Following pools' convention, one multiply-add (MAC) is counted as one hash (H), TH/s here means 10¹² multiply-adds per second ([how it is counted](docs/hashrate_calculation.md)). Your results depend on clocks, cooling, power limits and drivers. Numbers below are tested on stock settings unless noted; power from HWiNFO64.
@@ -127,7 +162,7 @@ Pearl hashrate at the default matrix size. Following pools' convention, one mult
 | Device | ISA | Hashrate | Power (W) | Note |
 |--------|-----|----------|-----------|------|
 | Radeon Pro 5500M | DP4A | 5.5 TH/s | 50 | --ocl-double-buff on |
-| Radeon RX 6700 XT | DP4A | 20.3 TH/s | 203 | --batch-size 16384 --ocl-double-buff on (16.4 TH/s at defaults); power is the GPU chip reading from AMD's driver |
+| Radeon RX 6700 XT | DP4A | 20 TH/s | 203 | --batch-size 16384 --ocl-double-buff on |
 
 ### Intel GPU (`onednn`)
 
@@ -146,17 +181,13 @@ Pearl hashrate at the default matrix size. Following pools' convention, one mult
 | Intel UHD 630 | Scalar | 4x8 | 140 GH/s |
 | Mali-G57 MC2 | DP4A | 4x8 | 115 GH/s |
 
-### Hexagon DSP (`hexagon`)
+### NPU
 
-| Device | Hashrate |
-|--------|----------|
-| Hexagon 686 (Snapdragon 480, v66, 2 HVX, 940MHz) | 400 GH/s |
-
-### Intel NPU (`intel_npu`)
-
-| Device | Hashrate |
-|--------|----------|
-| NPU3720 (Core Ultra 9 275HX, 2 compute tiles) | 800 GH/s |
+| Device | Backend | Hashrate |
+|--------|---------|----------|
+| Qualcomm Hexagon 686 (Snapdragon 480, v66, 2 HVX, 940MHz) | hexagon | 400 GH/s |
+| Intel NPU3720 (Core Ultra 9 275HX, 2 compute tiles) | intel_npu | 800 GH/s |
+| Sophgo SG2002 NPU (LicheeRV Nano) | proxy | 120 GH/s |
 
 ### CPU (`cpu`)
 
@@ -187,7 +218,7 @@ CPPminer keeps **1%** of mining for its development. About one matrix scan in ev
 
 ## Building from source
 
-Windows: `powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,OpenCl` (pick your backends). Linux and macOS: `./build.sh --backend cpu,opencl`. Requirements, all backends and build options: [docs/building.md](docs/building.md). How the code is organized: [docs/structure.md](docs/structure.md).
+Windows: `powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Cpu,OpenCl` (pick your backends). Linux and macOS: `./build.sh --backend cpu,opencl`. Requirements, all backends and build options: [docs/building.md](docs/building.md). How the code is organized: [docs/structure.md](docs/structure.md). The `proxy` backend and `--proxy-worker` are in every build (the worker needs the CPU backend); the SG2002 board worker is cross-compiled separately ([docs/building.md](docs/building.md#sg2002-worker)).
 
 ## Limitations
 Close sourced miners already extensively optimized Nvidia RTX20-50 and AMD RDNA3/4 GPUs. Competing with them is not the first priority of CPPminer today. The current CUDA backend is optimized for GTX10 (Pascal) GPUs only, which is unsupported in most miners. Support for those GPUs will be introduced in future versions, likely after the FP8 fork.

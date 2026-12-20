@@ -12,6 +12,7 @@ How to build the miner from source. Release zips need none of this; see the [REA
 - **OneDNN build:** Intel XeLP/XeHPG GPU + OpenCL + vendored oneDNN gemmstone/ngen (see `src/onednn/README.md`).
 - **Hexagon build:** Android/Linux on a Snapdragon with a cDSP (tested: Snapdragon 480, Hexagon v66). The miner needs no SDK; the DSP library `libpearlx_skel.so` is built with the Hexagon SDK (see [`src/pearl/hexagon/README.md`](../src/pearl/hexagon/README.md)).
 - **Intel NPU build:** Windows on a Core Ultra (NPU3720 class) with the stock NPU driver; OpenVINO and the patched `npu_compiler` built from source at pinned commits by `src/pearl/intel_npu/prepare_intel_npu_deps.ps1` (Git, Ninja, Python 3; hours on the first run). See [`src/pearl/intel_npu/README.md`](../src/pearl/intel_npu/README.md).
+- **Proxy backend:** built into every build with no extra dependencies (the host builds proofs with the Rust library above). `--proxy-worker` needs the CPU backend. The SG2002 board worker is a separate program: [SG2002 worker](#sg2002-worker).
 - **wgpu build:** Rust toolchain. Enable with `-DCP_ENABLE_WGPU=ON` / `-Backend Wgpu`. Builds two FFI crates: `rust/cp-pearl-wgpu-ffi` (Pearl) and `rust/cp-quantus-wgpu-ffi` (Quantus; build scripts fetch [`Quantus-Network/quantus-miner`](https://github.com/Quantus-Network/quantus-miner) into `third_party/quantus-miner` for `engine-gpu`).
 
 ## Build options (CMake)
@@ -42,11 +43,11 @@ cmake --build build --config Release
 
 Enable multiple backends in one binary and select at runtime with `--backend`. The algorithm and backend combinations are:
 
-| | cpu | cuda | opencl | onednn | wgpu | hexagon | intel_npu |
-|--|-----|------|--------|--------|------|---------|-----------|
-| pearl | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| quantus | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ |
-| pearl_fp8 | ✓ | ✓ (RTX 20/30/50) | ✓ (Intel Arc) | ✗ | ✗ | ✗ | ✗ |
+| | cpu | cuda | opencl | onednn | wgpu | hexagon | intel_npu | proxy |
+|-|-----|------|--------|--------|------|---------|-----------|-------|
+| pearl | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| quantus | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+| pearl_fp8 | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
 ## Build (Windows)
 
@@ -96,6 +97,19 @@ This script pulls third-party dependencies and runs CMake.
 ### Hexagon
 
 `./build.sh --backend cpu,hexagon` builds only the miner (its Hexagon worker and FastRPC client), and `build.ps1` has no Hexagon option. Neither script builds the DSP libraries the miner loads on the cDSP, `libpearlx_skel.so` and `libworker_pool.so`: they need the Hexagon SDK on an x86 machine. See [Build in the Hexagon README](../src/pearl/hexagon/README.md#build) for those, and for cross-compiling the miner for Android.
+
+## SG2002 worker
+
+The Sophgo SG2002 (LicheeRV Nano) worker in `workers/sg2002` is a standalone C program for the board; `build.ps1` and `build.sh` do not build it. Cross-compile it on a PC with a RISC-V Linux musl C compiler, the Milk-V SG200x TPU SDK, the BLAKE3 C sources and yyjson (the tested revisions are linked in [workers/sg2002/README.md](../workers/sg2002/README.md#build)):
+
+```sh
+cd workers/sg2002
+make CC=riscv64-unknown-linux-musl-gcc SDK=/path/to/tpu-sdk-sg200x \
+  BLAKE3_C=/path/to/BLAKE3/c YYJSON_SRC=/path/to/yyjson/src \
+  LDFLAGS='-Wl,--dynamic-linker=/lib/ld-musl-riscv64v0p7_xthead.so.1'
+```
+
+This produces `sg2002-worker`. The board's firmware supplies the TPU runtime (`/usr/bin/lib`), so the worker is a single file: copy it to the board and run it as shown in the [README](../README.md#remote-workers-proxy). The tested board binary was built with Zig and the board CPU's XThead extensions, which speed up packing and BLAKE3; the worker README has the flags and the board-side tests.
 
 ## Vendored proof stack (`third_party/`)
 

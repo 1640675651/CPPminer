@@ -8,11 +8,17 @@ Most options that take a value accept `--opt VALUE` and `--opt=VALUE`. The CUDA 
 
 | Flag | Description |
 |------|-------------|
-| `--algo` | `pearl` (default), `pearl_fp8`, or `quantus` (`qpow` / `qpow-poseidon2` aliases). Quantus: `cpu` / `cuda` / `wgpu` / `opencl`; Pearl: `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu`; Pearl FP8: `cpu` / `cuda` / `opencl` ([pearl_fp8.md](pearl_fp8.md)). `--pool` required for Quantus unless `--mock` |
+| `--algo` | `pearl` (default), `pearl_fp8`, or `quantus` (`qpow` / `qpow-poseidon2` aliases). Quantus: `cpu` / `cuda` / `wgpu` / `opencl`; Pearl: `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu` / `proxy`; Pearl FP8: `cpu` / `cuda` / `opencl` ([pearl_fp8.md](pearl_fp8.md)). `--pool` required for Quantus unless `--mock` |
 | `--gateway` | `tcp://host:port` for Pearl V4 miner RPC. Use `--mock` for an offline job. |
 | `--fp8-k K` | Pearl FP8 inner dimension, multiple of 32 (default 1024 for emulation, OpenCL and CPU; 4096 native) |
 | `--fp8-signal MODE` | Pearl FP8 signal: `poshalf` (default, +1 on opposite K halves) or `zero` |
-| `--backend` | `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu` (alias `npu`) (must be compiled in; must be valid for `--algo`).
+| `--backend` | `cpu` / `cuda` / `opencl` / `onednn` / `wgpu` / `hexagon` / `intel_npu` (alias `npu`) / `proxy` (must be compiled in; must be valid for `--algo`).
+| `--proxy-listen [ADDR:]PORT` | Proxy host: listen address (default `0.0.0.0:41381`). No authentication: use a private network or a tunnel ([proxy-protocol.md](proxy-protocol.md)) |
+| `--proxy-chunk N` | Proxy host: largest assignment in 16x16 tiles (default: a whole attempt) |
+| `--proxy-max-m M` | Proxy host: tallest attempt a worker may ask for (default max(`--m`, 16384)) |
+| `--proxy-profile P` | Proxy host and worker: `any` (default), `const64` or `sparse1` signal profile |
+| `--proxy-worker HOST[:PORT]` | Run as a CPU worker for a proxy host (default port 41381); `--m` / `--n` ask the host for that attempt shape |
+| `--proxy-worker-max N` | Proxy worker: exit after N assignments (tests) |
 | `--pool` | `stratum+tcp://host:port` (required for `--algo quantus` unless `--mock`) |
 | `--wallet` | Wallet address (required unless `--mock`) |
 | `--agent NAME` | Miner identification string sent to the pool (default `CPPminer/<version>`) |
