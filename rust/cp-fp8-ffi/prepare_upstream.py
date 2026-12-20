@@ -15,7 +15,8 @@ ADAPTER = '\n#[path = "../../../../../upstream_adapter.rs"]\npub mod cppminer;\n
 
 def git(*args, output=False):
     result = subprocess.run(
-        ["git", "-C", str(TREE), *args], check=True,
+        ["git", "-c", f"safe.directory={TREE.as_posix()}", "-C", str(TREE), *args],
+        check=True,
         stdout=subprocess.PIPE if output else None,
     )
     if output:
