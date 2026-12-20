@@ -30,6 +30,7 @@
 #if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
 #include "cp_pearl_hexagon_worker.h"
 #endif
+#include "cp_proxy.h"
 #if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
 #include "cp_pearl_npu_worker.h"
 #endif
@@ -111,6 +112,11 @@ extern "C" int cp_worker_has_intel_npu(void)
 #endif
 }
 
+extern "C" int cp_worker_has_proxy(void)
+{
+    return 1;
+}
+
 static CpBackendId default_backend(void)
 {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
@@ -171,6 +177,9 @@ extern "C" int cp_worker_select(CpBackendId id)
         g_backend = CP_BACKEND_INTEL_NPU;
         return 0;
 #endif
+    case CP_BACKEND_PROXY:
+        g_backend = CP_BACKEND_PROXY;
+        return 0;
     default:
         fprintf(stderr, "[worker] backend %d not built into this binary\n", (int)id);
         return -1;
@@ -194,6 +203,7 @@ extern "C" const char* cp_worker_backend_name(void)
     case CP_BACKEND_WGPU: return "wgpu";
     case CP_BACKEND_HEXAGON: return "hexagon";
     case CP_BACKEND_INTEL_NPU: return "intel_npu";
+    case CP_BACKEND_PROXY: return "proxy";
     default: return "none";
     }
 }
@@ -243,6 +253,10 @@ extern "C" void cp_worker_init(int* devices, int ndev)
         cp_pearl_npu_worker_init(devices, ndev);
         return;
 #endif
+    case CP_BACKEND_PROXY:
+        (void)devices; (void)ndev;
+        cp_proxy_host_init();
+        return;
     default:
         fprintf(stderr, "[worker] no backend available\n");
         break;
@@ -276,6 +290,8 @@ extern "C" int cp_worker_is_ready(void)
     case CP_BACKEND_INTEL_NPU:
         return cp_pearl_npu_worker_is_ready();
 #endif
+    case CP_BACKEND_PROXY:
+        return cp_proxy_host_is_ready();
     default:
         return 1;
     }
@@ -493,6 +509,9 @@ extern "C" int cp_worker_list_devices(void)
     case CP_BACKEND_CPU:
         printf("[cpu] host CPU backend (no device list)\n");
         return 0;
+    case CP_BACKEND_PROXY:
+        printf("[proxy] remote workers connect over TCP (no device list)\n");
+        return 0;
     default:
         fprintf(stderr, "[worker] no backend available for --list-devices\n");
         return 0;
@@ -528,6 +547,7 @@ extern "C" void cp_worker_shutdown(void)
 #if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
     case CP_BACKEND_INTEL_NPU: cp_pearl_npu_worker_shutdown(); break;
 #endif
+    case CP_BACKEND_PROXY: cp_proxy_host_shutdown(); break;
     default: break;
     }
 }
@@ -540,6 +560,11 @@ extern "C" void cp_worker_apply_backend_defaults(void)
          layout == CP_TILE_LAYOUT_CONTIGUOUS_4x8 || layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16 ||
          layout == CP_TILE_LAYOUT_CONTIGUOUS_4x64);
     pearl_set_contiguous_tiles(contiguous);
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY) {
+        /* Profile pearl-int8-contig16-sparse1-v1: 16x16 hash tiles. */
+        cp_pp_set_hash_tile(16, 16);
+        pearl_set_contiguous_tile_shape(16, 16);
+    }
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
     if(cp_worker_backend_id() == CP_BACKEND_CPU) {
         /* 16x16 hash tile: two 8x16 micro tiles, or four 16x4 quarters (Case33GemmXor). */
@@ -737,7 +762,7 @@ extern "C" int cp_worker_prefers_host_matrices(void)
 extern "C" int cp_worker_writes_host_signal_a(void)
 {
     if(cp_worker_backend_id() == CP_BACKEND_CPU || cp_worker_backend_id() == CP_BACKEND_HEXAGON ||
-       cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
+       cp_worker_backend_id() == CP_BACKEND_INTEL_NPU || cp_worker_backend_id() == CP_BACKEND_PROXY)
         return 1;
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     if(cp_worker_backend_id() == CP_BACKEND_ONEDNN)
@@ -768,6 +793,8 @@ extern "C" void cp_worker_free_host_signal_a(int8_t* p)
 
 extern "C" int cp_worker_worker_handles_matrix_prep(void)
 {
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        return 1;
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_handles_matrix_prep();
@@ -831,10 +858,18 @@ extern "C" void cp_worker_begin_job(const uint8_t job_key[32], int m, int n,
     if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
         cp_pearl_npu_worker_begin_job(job_key, m, n, cert_version);
 #endif
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        cp_proxy_host_begin_job(job_key, m, n, cert_version);
     (void)job_key;
     (void)m;
     (void)n;
     (void)cert_version;
+}
+
+extern "C" void cp_worker_end_job(void)
+{
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        cp_proxy_host_end_job();
 }
 
 extern "C" int cp_contiguous_tile_layout_for_shape(int mr, int w)
@@ -853,7 +888,7 @@ extern "C" int cp_worker_default_tile_layout(void)
         return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
     if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
         return CP_TILE_LAYOUT_CONTIGUOUS_4x64;
-    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU)
+    if(cp_worker_backend_id() == CP_BACKEND_INTEL_NPU || cp_worker_backend_id() == CP_BACKEND_PROXY)
         return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     if(cp_worker_backend_id() == CP_BACKEND_ONEDNN) {
@@ -954,6 +989,11 @@ extern "C" int cp_worker_mine_attempt(
             h_A_noisy, h_B_noisy, a_key, h_A_sig, h_Bt_sig,
             out_t_rows, out_t_cols, out_tiles_scanned);
 #endif
+    case CP_BACKEND_PROXY:
+        (void)ab_seed; (void)ab_seed_len; (void)job_key; (void)cpu_matrices;
+        (void)h_A_noisy; (void)h_B_noisy; (void)a_key; (void)h_Bt_sig;
+        return cp_proxy_host_mine_attempt(pool_tgt, m, n, h_A_sig, out_t_rows, out_t_cols,
+                                          out_tiles_scanned);
     default:
         fprintf(stderr, "[worker] mine_attempt: no backend\n");
         return -1;
@@ -963,6 +1003,10 @@ extern "C" int cp_worker_mine_attempt(
 extern "C" int cp_worker_fetch_share_signals(int8_t* h_A_sig, int8_t* h_Bt_sig)
 {
     switch(cp_worker_backend_id()){
+    case CP_BACKEND_PROXY:
+        (void)h_A_sig;
+        (void)h_Bt_sig;
+        return 0; /* the proxy writes the hit's signal row on the host */
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
     case CP_BACKEND_CPU:
         (void)h_A_sig;
@@ -1045,13 +1089,34 @@ extern "C" int cp_worker_proof_rows(int m)
     return m;
 }
 
+extern "C" int cp_worker_host_signal_rows(int m)
+{
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        return cp_proxy_host_signal_rows(m);
+    return m;
+}
+
+extern "C" void cp_worker_hit_shape(int* m, int* n)
+{
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        cp_proxy_host_last_hit_shape(m, n);
+}
+
+extern "C" const int8_t* cp_worker_hit_bt(void)
+{
+    if(cp_worker_backend_id() == CP_BACKEND_PROXY)
+        return cp_proxy_host_last_hit_bt();
+    return NULL;
+}
+
 extern "C" int cp_worker_needs_host_bt(void)
 {
     /* The CPU, OpenCL, oneDNN, wgpu, Hexagon and Intel NPU workers build noisy B from the zero-B seed
      * and never write signal B^T, even with --cpu-gen. */
     const int backend = cp_worker_backend_id();
     if(backend == CP_BACKEND_CPU || backend == CP_BACKEND_OPENCL || backend == CP_BACKEND_ONEDNN ||
-       backend == CP_BACKEND_WGPU || backend == CP_BACKEND_HEXAGON || backend == CP_BACKEND_INTEL_NPU)
+       backend == CP_BACKEND_WGPU || backend == CP_BACKEND_HEXAGON || backend == CP_BACKEND_INTEL_NPU ||
+       backend == CP_BACKEND_PROXY)
         return 0;
     return !cp_worker_supports_share_witness();
 }

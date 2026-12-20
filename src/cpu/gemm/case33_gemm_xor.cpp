@@ -548,6 +548,12 @@ extern "C" void case33_avx2_16x4_xor(const int8_t *a, const int8_t *b, int block
                                      uint32_t *out, const int32_t *correction);
 extern "C" void case33_ssse3_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
                                       uint32_t *out, const int32_t *correction);
+extern "C" void case33_avxvnni_raw_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                            uint32_t *out);
+extern "C" void case33_avx2_raw_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                         uint32_t *out);
+extern "C" void case33_ssse3_raw_16x4_xor(const int8_t *a, const int8_t *b, int blocks,
+                                          uint32_t *out);
 
 /* One 16x4 tile over all of K: rows 0-7 from the packed 8-row tile a, rows 8-15 from the next
  * one; tile_xor[kb] ^= the XOR of its 64 cells after panel kb. correction: the quarter's
@@ -558,14 +564,18 @@ inline void run_16x4(Tile16x4 kernel, const int8_t *a, const int8_t *b_quarter, 
     case Tile16x4::S8S8:
         case33_avxvnni_int8_16x4_xor(a, b_quarter, blocks_k, tile_xor);
         break;
+    /* No correction: RawU8S8 (A as is), the uncorrected twins. */
     case Tile16x4::U8S8:
-        case33_avxvnni_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        if (correction) case33_avxvnni_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        else case33_avxvnni_raw_16x4_xor(a, b_quarter, blocks_k, tile_xor);
         break;
     case Tile16x4::Avx2U8S8:
-        case33_avx2_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        if (correction) case33_avx2_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        else case33_avx2_raw_16x4_xor(a, b_quarter, blocks_k, tile_xor);
         break;
     case Tile16x4::Ssse3U8S8:
-        case33_ssse3_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        if (correction) case33_ssse3_16x4_xor(a, b_quarter, blocks_k, tile_xor, correction);
+        else case33_ssse3_raw_16x4_xor(a, b_quarter, blocks_k, tile_xor);
         break;
     default:
         break;
@@ -1048,6 +1058,40 @@ int case33_test_simd_parity() {
             if (!ok) return 2;
         }
     }
+
+    /* Raw u8s8 (proxy const64 scans): operands 64 + noise, i.e. both in [1, 127]. */
+    for (size_t i = 0; i < a.size(); ++i)
+        a[i] = static_cast<int8_t>(1 + static_cast<int>(i * 17u % 127u));
+    for (size_t i = 0; i < b.size(); ++i)
+        b[i] = static_cast<int8_t>(1 + static_cast<int>(i * 29u % 127u));
+    Case33GemmXor scalar;
+    scalar.set_isa(Case33Isa::Scalar);
+    scalar.set_int8_mode(Case32Int8Mode::ExactS8S8);
+    if (!scalar.init(kTestM, kTestN, K_DIM, a.data(), b.data())) return 1;
+    scalar.run();
+    const std::vector<uint32_t> expected = scalar.tile_xor();
+    for (Case33Isa isa : {Case33Isa::Sse, Case33Isa::Avx2, Case33Isa::AvxVnni,
+                           Case33Isa::Avx512Vnni, Case33Isa::Avx512Bw}) {
+        const char *isa_name = isa == Case33Isa::Sse          ? "SSSE3"
+                               : isa == Case33Isa::Avx2       ? "AVX2"
+                               : isa == Case33Isa::AvxVnni    ? "AVX-VNNI"
+                               : isa == Case33Isa::Avx512Vnni ? "AVX512-VNNI"
+                                                              : "AVX512-BW";
+        Case33GemmXor candidate;
+        candidate.set_isa(isa);
+        candidate.set_int8_mode(Case32Int8Mode::RawU8S8);
+        if (!candidate.resolve_runtime_isa()) {
+            std::printf("[cpu] SIMD parity %-13s %-10s skipped (unavailable)\n", isa_name,
+                        "raw u8s8");
+            continue;
+        }
+        if (!candidate.init(kTestM, kTestN, K_DIM, a.data(), b.data())) return 1;
+        candidate.run();
+        const bool ok = candidate.tile_xor() == expected;
+        std::printf("[cpu] SIMD parity %-13s %-10s %s (operands 1..127)\n", isa_name, "raw u8s8",
+                    ok ? "matches scalar" : "MISMATCH");
+        if (!ok) return 2;
+    }
     return 0;
 }
 
@@ -1096,7 +1140,7 @@ void Case33GemmXor::update_backend_label_() {
 #else
     const char *par = "serial";
 #endif
-    const char *dot = use_fast ? "u8s8" : "exact s8s8";
+    const char *dot = !use_fast ? "exact s8s8" : offset_u8s8_() ? "u8s8" : "raw u8s8";
     if (isa_used_ == Case33Isa::Avx512Vnni) {
         std::snprintf(backend_buf_, sizeof(backend_buf_),
                       "ukernel %s %dx%d 2D-par fused-K %s+XOR, AVX512-VNNI 8x16 KR=%d%s",
@@ -1176,7 +1220,7 @@ bool Case33GemmXor::fused_noisy_prepack_b_(const int8_t *b_signal,
     std::vector<uint32_t> pairs(static_cast<size_t>(K_) * 2u);
     pearl_build_perm_pairs_b(b_noise_seed, K_, rank, pairs.data());
 
-    const bool use_fast = use_fast_u8s8_();
+    const bool use_fast = offset_u8s8_(); /* compensation; RawU8S8 needs none */
     b_comp_ms_.clear();
     if (use_fast) {
         b_comp_ms_.assign(static_cast<size_t>(kNumMilestones) * static_cast<size_t>(N_), 0);
@@ -1247,7 +1291,7 @@ bool Case33GemmXor::fused_noisy_prepack_a_(const int8_t *a_signal,
 
     std::vector<uint32_t> pairs(static_cast<size_t>(K_) * 2u);
     pearl_build_perm_pairs_a(a_noise_seed, K_, rank, pairs.data());
-    const bool offset_a128 = use_fast_u8s8_();
+    const bool offset_a128 = offset_u8s8_();
 
     std::atomic<int> aborted{0};
 #if defined(_OPENMP)
@@ -1326,7 +1370,7 @@ bool Case33GemmXor::prepare_job_b(int M, int N, int K, std::vector<int8_t> *b_bu
         }
 
         b_comp_ms_.clear();
-        if (use_fast) {
+        if (offset_u8s8_()) {
             compute_b_compensation_milestones(b_row, K_, N_, kNumMilestones, milestone_k_,
                                               &b_comp_ms_);
         }
@@ -1343,7 +1387,7 @@ bool Case33GemmXor::prepare_job_b(int M, int N, int K, std::vector<int8_t> *b_bu
     }
     if (tile16x4_active()) {
         relayout_b_quarters(b_scan_, N_ / kNR, blocks_k_);
-        if (use_fast) {
+        if (offset_u8s8_()) {
             std::vector<int32_t> corrections;
             build_corrections_16x4(b_comp_ms_, N_, blocks_k_, &corrections);
             b_comp_ms_.swap(corrections);
@@ -1375,12 +1419,12 @@ bool Case33GemmXor::prepare_attempt_a(std::vector<int8_t> *a_buf, const int8_t *
         }
         if (prepack_mode_ == Case33PrepackMode::ReuseScanBuf) {
             std::vector<int8_t> prepacked;
-            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, use_fast, &prepacked);
+            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &prepacked);
             std::swap(*a_buf, prepacked);
             a_pre_.clear();
             a_scan_ = a_buf->data();
         } else if (use_fast) {
-            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, true, &a_pre_);
+            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &a_pre_);
             a_scan_ = a_pre_.data();
         } else {
             prepack_a_all(a_buf->data(), M_, K_, blocks_k_, false, &a_pre_);
@@ -1421,7 +1465,7 @@ void Case33GemmXor::run() {
     const bool use_fast = use_fast_u8s8_();
     run_fused_impl(a_scan_, b_scan_, N_, blocks_k_, blocks_per_milestone_,
                    kNumMilestones, macro_rows_, macro_cols_, tile_cols_, tile_count_,
-                   b_comp_ms_.data(), use_fast, isa_used_, sse_tile_, true, &tile_xor_);
+                   b_comp_or_null_(), use_fast, isa_used_, sse_tile_, true, &tile_xor_);
 }
 
 bool Case33GemmXor::scan_tiles(
@@ -1434,7 +1478,7 @@ bool Case33GemmXor::scan_tiles(
     const bool use_fast = use_fast_u8s8_();
     return run_online_tile_scan(a_scan_, b_scan_, N_, blocks_k_,
                                 blocks_per_milestone_, kNumMilestones, macro_rows_,
-                                macro_cols_, b_comp_ms_.data(), use_fast, isa_used_,
+                                macro_cols_, b_comp_or_null_(), use_fast, isa_used_,
                                 sse_tile_, on_tile, should_cancel);
 }
 
@@ -1445,5 +1489,5 @@ void Case33GemmXor::run_gemm_only() {
     const bool use_fast = use_fast_u8s8_();
     run_fused_impl(a_scan_, b_scan_, N_, blocks_k_, blocks_per_milestone_,
                    kNumMilestones, macro_rows_, macro_cols_, tile_cols_, tile_count_,
-                   b_comp_ms_.data(), use_fast, isa_used_, sse_tile_, false, &tile_xor_);
+                   b_comp_or_null_(), use_fast, isa_used_, sse_tile_, false, &tile_xor_);
 }

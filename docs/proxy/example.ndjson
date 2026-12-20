@@ -1,0 +1,5 @@
+{"type":"hello","versions":[1],"profiles":["pearl-int8-contig16-sparse1-v1"]}
+{"type":"welcome","version":1,"profile":"pearl-int8-contig16-sparse1-v1"}
+{"type":"work","job":"00000000000000000000000000000001","attempt":"00000000000000000000000000000002","work":"00000000000000000000000000000003","first":1,"count":3,"params":{"m":32,"n":32,"cert":3,"signal_seed":"0102030405060708","a_noise":"df86975134032972ee42fccd2746b53a5609ad6936f4eeab5174c04d7bf8d884","b_noise":"8497857bd3c1fe9f5f1563b11afaae55ed6cbfe5e597feed88940819b5cc1aac","bound_be":"255aa008f31bec2ad4a2983602a6c9a357a258b60735142f55fa5a3b93300000"}}
+{"type":"hit","work":"00000000000000000000000000000003","unit":3}
+{"type":"done","work":"00000000000000000000000000000003","status":"complete","prefix":3}

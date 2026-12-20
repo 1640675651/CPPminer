@@ -26,6 +26,10 @@ Four kernels with the same arguments (correction only for the u8s8 ones):
      * sums, so these are exact only while |B| <= 64 (Pearl's zero-B noise is). */
     void case33_avx2_16x4_xor(...);    /* as case33_avxvnni_16x4_xor */
     void case33_ssse3_16x4_xor(...);   /* as case33_avxvnni_16x4_xor */
+    /* Raw u8s8 twins of the three above (case33_avxvnni_raw_16x4_xor, case33_avx2_raw_16x4_xor,
+     * case33_ssse3_raw_16x4_xor): A read as plain unsigned bytes, no correction argument.
+     * For constant-64 operands (A and B in [1, 127]): PMADDUBSW pair sums stay at most
+     * 2 * 127 * 127 = 32258, so they are exact too. */
 
 a           Rows 0..7 of the 16-row tile: one packed 8-row A tile (A+128 as
             unsigned bytes for the u8s8 kernels, plain signed A for AVX-VNNI-INT8),
@@ -77,9 +81,13 @@ class Kernel:
     the SSSE3 kernel must stay legacy SSE for CPUs without AVX. park: stack bytes for
     parked accumulators (the body addresses them as [rsp+PARK+...])."""
 
-    def __init__(self, name, signed, body, vex=True, park=0):
+    def __init__(self, name, signed, body, vex=True, park=0, corr=None):
         self.name = name
         self.signed = signed
+        # corr: takes and applies the per-panel correction (u8s8 on A+128). The raw u8s8
+        # kernels (corr=False) read A as plain unsigned bytes, for operands already in
+        # [0, 127] (constant-64 signals), and have no correction argument.
+        self.corr = (not signed) if corr is None else corr
         self.body = body
         self.vex = vex
         self.park = park
@@ -104,7 +112,7 @@ def load_a(step):
 
 
 def correct_panel(kernel):
-    if kernel.signed:
+    if not kernel.corr:
         return []
     out = []
     for c in range(COLS):
@@ -210,7 +218,9 @@ UNROLL = 4
 STEP_ITERS = K_STEPS // UNROLL
 
 
-def correct_panel_avx2():
+def correct_panel_avx2(kernel):
+    if not kernel.corr:
+        return []
     out = []
     for c in range(COLS):
         out += [f"vpbroadcastd ymm14, dword ptr [rcx+{c * 4}]",
@@ -220,12 +230,12 @@ def correct_panel_avx2():
     return out
 
 
-def avx2_body(_kernel):
+def avx2_body(kernel):
     """C in ymm0..7 as for AVX-VNNI, A in ymm8/9, ones (int16) in ymm15; B broadcasts
     ymm10/13 and products ymm11/14 and ymm12 alternate between columns."""
     out = ["vpxor ymm%d, ymm%d, ymm%d" % (i, i, i) for i in range(8)]
     out += ["vpcmpeqw ymm15, ymm15, ymm15", "vpsrlw ymm15, ymm15, 15", "ALIGN64", "@panel:"]
-    out += correct_panel_avx2()
+    out += correct_panel_avx2(kernel)
     out += [f"mov eax, {STEP_ITERS}", "ALIGN64", "@step:"]
     for s in range(UNROLL):
         out += [f"vmovdqu ymm8, ymmword ptr [r10+{s * 32}]",
@@ -283,7 +293,7 @@ def ssse3_steps(a_reg):
     return out
 
 
-def ssse3_parked_body(_kernel):
+def ssse3_parked_body(kernel):
     """As case35_ssse3.cpp: per panel, rows 0..7 then rows 8..15, each half's eight
     accumulators in xmm0..7 and the other half's parked on the stack (256 bytes at PARK)."""
     out = ["pxor xmm0, xmm0"] + [f"movdqu xmmword ptr [rsp+{PARK}+{i * 16}], xmm0"
@@ -292,7 +302,7 @@ def ssse3_parked_body(_kernel):
     for half, a_reg in ((0, "r10"), (1, "rdx")):
         out += [f"movdqu xmm{i}, xmmword ptr [rsp+{PARK}+{(half * 8 + i) * 16}]"
                 for i in range(8)]
-        for c in range(COLS):
+        for c in range(COLS if kernel.corr else 0):
             out += [f"movd xmm14, dword ptr [rcx+{c * 4}]",
                     "pshufd xmm14, xmm14, 0",
                     f"psubd xmm{2 * c}, xmm14",
@@ -308,7 +318,7 @@ def ssse3_parked_body(_kernel):
                 "xor dword ptr [r9], eax"]
         if half == 0:
             out.append(f"sub r11, {B_PANEL}")   # rows 8..15 read the same B panel
-    out += ["add rcx, 16", "add r9, 4", "dec r8d", "jnz @panel"]
+    out += (["add rcx, 16"] if kernel.corr else []) + ["add r9, 4", "dec r8d", "jnz @panel"]
     return out
 
 
@@ -316,7 +326,11 @@ KERNELS = [Kernel("case33_avxvnni_16x4_xor", signed=False, body=body),
            Kernel("case33_avxvnni_int8_16x4_xor", signed=True, body=body),
            Kernel("case33_avx2_16x4_xor", signed=False, body=avx2_body),
            Kernel("case33_ssse3_16x4_xor", signed=False, body=ssse3_parked_body, vex=False,
-                  park=256)]
+                  park=256),
+           Kernel("case33_avxvnni_raw_16x4_xor", signed=False, body=body, corr=False),
+           Kernel("case33_avx2_raw_16x4_xor", signed=False, body=avx2_body, corr=False),
+           Kernel("case33_ssse3_raw_16x4_xor", signed=False, body=ssse3_parked_body, vex=False,
+                  park=256, corr=False)]
 
 
 HEADER = ("AVX-VNNI / AVX-VNNI-INT8 / AVX2 / SSSE3 16x4 GEMM + milestone XOR (port of\n"
@@ -328,7 +342,7 @@ def masm_proc(kernel):
     proc = kernel.name
     dot = "vpdpbssd " if kernel.signed else "vex vpdpbusd "
     sub = 168 + kernel.park  # xmm6..15 (Win64 callee-saved) + alignment, then parked C
-    if kernel.signed:
+    if not kernel.corr:
         args = "; Windows x64: RCX=a, RDX=b, R8D=blocks, R9=out."
     else:
         args = "; Windows x64: RCX=a, RDX=b, R8D=blocks, R9=out, [rsp+40]=correction."
@@ -345,7 +359,7 @@ def masm_proc(kernel):
     lines += ["    .endprolog",
               "    mov r10, rcx",
               "    mov r11, rdx"]
-    if not kernel.signed:
+    if kernel.corr:
         lines.append(f"    mov rcx, qword ptr [rsp+{sub + 8 + 32}]")
     lines += ["    mov edx, r8d",
               "    shl rdx, 10",
@@ -387,7 +401,7 @@ def masm():
 def gas_proc(kernel):
     proc = kernel.name
     dot = "vpdpbssd " if kernel.signed else "{vex} vpdpbusd "
-    if kernel.signed:
+    if not kernel.corr:
         args = "/* System V x86-64: RDI=a, RSI=b, EDX=blocks, RCX=out. */"
     else:
         args = "/* System V x86-64: RDI=a, RSI=b, EDX=blocks, RCX=out, R8=correction. */"
@@ -399,7 +413,7 @@ def gas_proc(kernel):
              "    mov r10, rdi",
              "    mov r11, rsi",
              "    mov r9, rcx"]
-    if not kernel.signed:
+    if kernel.corr:
         lines.append("    mov rcx, r8")
     lines.append("    mov r8d, edx")
     if kernel.park:

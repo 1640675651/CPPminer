@@ -1,5 +1,6 @@
 #include "cp_options.h"
 #include "cp_algo.h"
+#include "cp_proxy.h"
 #include "cp_cli.h"
 #include "cp_config.h"
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
@@ -66,6 +67,7 @@ static void print_usage(void)
 #if defined(CP_ENABLE_INTEL_NPU) && CP_ENABLE_INTEL_NPU
     printf("|intel_npu");
 #endif
+    printf("|proxy");
     printf(" (built: ");
     {
         int first = 1;
@@ -76,6 +78,7 @@ static void print_usage(void)
         if(cp_worker_has_wgpu()){ printf("%swgpu", first ? "" : ","); first = 0; }
         if(cp_worker_has_hexagon()){ printf("%shexagon", first ? "" : ","); first = 0; }
         if(cp_worker_has_intel_npu()){ printf("%sintel_npu", first ? "" : ","); first = 0; }
+        if(cp_worker_has_proxy()){ printf("%sproxy", first ? "" : ","); first = 0; }
         if(first) printf("none");
     }
     printf(")\n");
@@ -83,6 +86,16 @@ static void print_usage(void)
     printf("                     or wgpu mining-adapter indices (--list-devices)\n");
     printf("                     (default: 0; OpenCL prefers discrete GPU first)\n");
     printf("  --list-devices     list devices for the selected backend and exit\n");
+    printf("  proxy (pearl INT8): remote workers scan, this process keeps the pool, builds and\n");
+    printf("                     verifies proofs (docs/proxy-protocol.md)\n");
+    printf("  --proxy-listen [ADDR:]PORT  proxy backend listen address (default 0.0.0.0:%d)\n",
+           CP_PROXY_DEFAULT_PORT);
+    printf("  --proxy-chunk N    proxy: largest assignment in 16x16 tiles (default: whole attempt)\n");
+    printf("  --proxy-max-m M    proxy: tallest attempt a worker may ask for (default max(--m, 16384))\n");
+    printf("  --proxy-profile P  proxy host / worker: any (default), const64 (constant-64 signals,\n");
+    printf("                     workers need no signal seed) or sparse1 (one random row of A)\n");
+    printf("  --proxy-worker HOST[:PORT]  run as a worker for a proxy host (scans with --backend cpu);\n");
+    printf("                     with --m/--n it asks the host for that attempt shape\n");
 #if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
     printf("  --ocl-platform P   OpenCL/OneDNN: only enumerate platform index P\n");
 #else
@@ -309,6 +322,7 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
             else if(!strcmp(b, "wgpu")) o->backend_sel = CP_BACKEND_WGPU;
             else if(!strcmp(b, "hexagon")) o->backend_sel = CP_BACKEND_HEXAGON;
             else if(!strcmp(b, "intel_npu") || !strcmp(b, "npu")) o->backend_sel = CP_BACKEND_INTEL_NPU;
+            else if(!strcmp(b, "proxy")) o->backend_sel = CP_BACKEND_PROXY;
             else {
                 fprintf(stderr, "unknown --backend %s\n", b);
                 return 1;
@@ -579,6 +593,26 @@ static int parse_argv(int argc, char** argv, CpOptions* o, std::string& option)
             o->api_port = cp_cli_int(cp_cli_value(argc, argv, i), 1, 65535);
         } else if(cp_cli_option(argv[i], "--api-bind")){
             o->api_bind = cp_cli_value(argc, argv, i, 64);
+        } else if(cp_cli_option(argv[i], "--proxy-listen")){
+            const char* v = cp_cli_value(argc, argv, i, 128);
+            if(cp_proxy_host_set_listen(v) != 0){
+                fprintf(stderr, "bad --proxy-listen %s (want [ADDR:]PORT)\n", v);
+                return 1;
+            }
+        } else if(cp_cli_option(argv[i], "--proxy-chunk")){
+            cp_proxy_host_set_chunk((uint32_t)cp_cli_int(cp_cli_value(argc, argv, i), 0, 2147483647));
+        } else if(cp_cli_option(argv[i], "--proxy-max-m")){
+            cp_proxy_host_set_max_m(cp_cli_int(cp_cli_value(argc, argv, i), 128, CP_MATRIX_DIM_MAX));
+        } else if(cp_cli_option(argv[i], "--proxy-profile")){
+            const char* v = cp_cli_value(argc, argv, i, 32);
+            if(cp_proxy_set_profiles(v) != 0){
+                fprintf(stderr, "bad --proxy-profile %s (want any, const64 or sparse1)\n", v);
+                return 1;
+            }
+        } else if(cp_cli_option(argv[i], "--proxy-worker")){
+            o->proxy_worker = cp_cli_value(argc, argv, i, 255);
+        } else if(cp_cli_option(argv[i], "--proxy-worker-max")){
+            o->proxy_worker_max = cp_cli_int(cp_cli_value(argc, argv, i), 0, 2147483647);
         } else if(cp_cli_option(argv[i], "--pool-pass")){
             cp_cli_string(argc, argv, i, pool_pass_global, sizeof(pool_pass_global));
         } else if(!strcmp(argv[i], "--verbose")){

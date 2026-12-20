@@ -119,6 +119,11 @@ int cp_apply_backend_options(CpOptions* o)
     const bool use_8x20 = o->cuda_mma == CP_CUDA_MMA_ONCHIP_8X20;
     if(o->algo_sel == CP_ALGO_PEARL){
         int preferred_m = M_DIM, preferred_n = N_DIM;
+        if(cp_worker_backend_id() == CP_BACKEND_PROXY){
+            /* One attempt is one worker's assignment: keep it small enough for boards. */
+            preferred_m = 2048;
+            preferred_n = 2048;
+        }
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
         if(gpu_scan && o->ndev <= 1 && (!o->matrix_m || !o->matrix_n)){
             cp_cuda_int8_preferences(o->devs[0], o->cuda_mma, o->matrix_m, &preferred_m, &preferred_n);
@@ -140,7 +145,9 @@ int cp_apply_backend_options(CpOptions* o)
                 return 1;
             }
         } else {
-            const int alignment = cuda ? 256 : (cp_worker_backend_id() == CP_BACKEND_CPU ? 128 : 1024);
+            const int alignment = cuda ? 256
+                : (cp_worker_backend_id() == CP_BACKEND_CPU || cp_worker_backend_id() == CP_BACKEND_PROXY) ? 128
+                : 1024;
             if(m % alignment || n % alignment){
                 fprintf(stderr, "Pearl INT8 on %s requires --m and --n in multiples of %d rows/columns\n",
                         cp_worker_backend_name(), alignment);

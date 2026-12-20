@@ -8,6 +8,7 @@
 #include "cp_mine.h"
 #include "cp_options.h"
 #include "cp_pool_session.h"
+#include "cp_proxy.h"
 #include "cp_qpow_mine.h"
 #include "cp_state.h"
 #include "cp_util.h"
@@ -105,7 +106,36 @@ int main(int argc, char** argv)
     if(opt.list_devices)
         return cp_list_devices(&opt);
 
+    if(opt.proxy_worker){
+        /* Worker for a proxy host: no pool, no wallet; the host sends everything to scan. */
+        if(opt.algo_sel != CP_ALGO_PEARL){
+            fprintf(stderr, "--proxy-worker serves Pearl INT8 only\n");
+            return 1;
+        }
+        if(opt.backend_sel == CP_BACKEND_NONE) opt.backend_sel = CP_BACKEND_CPU;
+        if(opt.backend_sel == CP_BACKEND_PROXY){
+            fprintf(stderr, "--proxy-worker needs a scanning backend (cpu)\n");
+            return 1;
+        }
+    }
+
     if(cp_apply_backend_options(&opt) != 0) return 1;
+
+    if(opt.proxy_worker){
+        /* The CPU engine options cp_pearl_backend_setup would apply (--simd, --prepack). */
+        cp_worker_set_prepack_mode(opt.prepack_mode);
+        if(cp_worker_set_simd_isa(opt.simd_isa) != 0) return 1;
+        cp_worker_init(opt.devs, opt.ndev ? opt.ndev : 1);
+        if(!cp_worker_is_ready()){
+            fprintf(stderr, "[%s] backend init failed; exiting\n", cp_worker_backend_name());
+            return 1;
+        }
+        /* --m / --n: ask the host for this attempt shape (validated above for the CPU engine). */
+        if(opt.matrix_m || opt.matrix_n) cp_proxy_worker_set_shape(g_m_active, g_n_active);
+        const int rc = cp_proxy_worker_run(opt.proxy_worker, 0, opt.proxy_worker_max);
+        cp_worker_shutdown();
+        return rc;
+    }
 
     {
         const int rc = cp_run_test_modes(&opt);

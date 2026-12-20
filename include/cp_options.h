@@ -72,6 +72,8 @@ struct CpOptions {
     CpBackendId backend_sel = CP_BACKEND_NONE;
     int api_port = 0;              /* --api-port, 0 = no stats API */
     const char* api_bind = NULL;   /* --api-bind, NULL = 127.0.0.1 */
+    const char* proxy_worker = NULL; /* --proxy-worker HOST[:PORT]: serve a proxy host */
+    int proxy_worker_max = 0;        /* --proxy-worker-max N: exit after N assignments (tests) */
 };
 
 /* CP_SIMD / CASE33_ISA, then argv.

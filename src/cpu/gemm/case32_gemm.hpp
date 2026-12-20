@@ -14,6 +14,10 @@ enum class Case32Int8Mode {
     FastU8S8,
     // sign_epi8 + maddubs: literal signed dot; AVX2 disabled when B contains INT8_MIN.
     ExactS8S8,
+    // u8 x s8 dot on A as is: no +128 offset, no compensation. Exact only when every A byte is
+    // in [0, 127] and the maddubs pair sums cannot saturate (constant-64 operands: A and B in
+    // [1, 127], at most 2 * 127 * 127 = 32258). Case 3.3 only; the proxy worker's const64 scans.
+    RawU8S8,
 };
 
 struct Case32Gemm {

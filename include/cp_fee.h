@@ -14,10 +14,15 @@ extern "C" {
  *   - Pearl:   hash tiles; T = tiles in one full matrix scan
  *   - Quantus: microseconds of active hashing; T = CP_FEE_QPOW_TURN_US
  * User work: debt += units
- * When debt >= 100 * T, run fee work; fee work: debt -= 100 * units (clamped at 0)
- * Leave fee mode when debt < 100*T (Pearl: one fee matrix, never split) or when
- * debt reaches 0 (Quantus: a full T-long turn, so wallet switches stay rare).
- * Seed debt = 50 * T so the first fee lands mid-period.
+ * Fee window W: Pearl = whole matrices covering at least CP_FEE_WINDOW_MIN_SEC of work at
+ * the miner's measured user rate (at least one matrix); Quantus = T.
+ * When debt >= 100 * W, run fee work; fee work: debt -= 100 * units (clamped at 0)
+ * Leave fee mode when debt < 100*T (Pearl: whole fee matrices, never split, so about W
+ * tiles) or when debt reaches 0 (Quantus: a full T-long turn).
+ * So the fee stays 1% and a fast miner switches wallets about once per 1000 s, not once
+ * per 100 matrices (each switch costs a reconnect). Pearl waits for
+ * CP_FEE_RATE_MIN_SEC of measured user work before its first fee window.
+ * Seed debt = 50 * T so the first fee lands early in the first period.
  * Reconnect + re-authorize/login when the wanted wallet changes.
  *
  * Fee sessions go to fixed fee pools (LuckyPool, then Kryptex), tried in order, then to the
@@ -29,6 +34,8 @@ extern "C" {
 
 #define CP_FEE_PERIOD 100
 #define CP_FEE_QPOW_TURN_US (10ull * 1000000ull) /* 10 s fee per 1000 s mining */
+#define CP_FEE_WINDOW_MIN_SEC 10.0 /* Pearl: shortest fee window, in seconds of work */
+#define CP_FEE_RATE_MIN_SEC 5.0    /* Pearl: user work timed before the window is sized */
 
 void cp_fee_init(const char* user_wallet, int enable, CpAlgoId algo);
 
@@ -58,6 +65,10 @@ const char* cp_fee_format(uint64_t units, char* buf, int cap);
 uint64_t cp_fee_debt(void);
 uint64_t cp_fee_tiles_per_matrix(void);
 uint64_t cp_fee_threshold(void);
+/* Pearl fee window W in tiles (a multiple of T); T before the rate is known. */
+uint64_t cp_fee_window(void);
+/* Tests: replace the clock (seconds; NULL = steady clock). Call before cp_fee_init. */
+void cp_fee_set_clock_for_test(double (*now)(void));
 int cp_fee_enabled(void);
 /* 1 while the current pool session mines for the dev fee */
 int cp_fee_session_is_dev(void);

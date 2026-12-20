@@ -95,6 +95,21 @@ AVX512-BW, AVX2, and SSSE3 paths. AVX-VNNI-INT8's `vpdpbssd` takes two signed
 operands, so `--simd avxvnni-int8` packs plain signed A and skips the
 compensation entirely.
 
+Raw u8s8 (`Case32Int8Mode::RawU8S8`) drops the offset and the compensation on
+the other u8s8 paths too, for operands that are already in [0, 127]. The proxy
+worker's constant-64 scans (`pearl-int8-contig16-const64-v1`, both operands
+64 + noise in [1, 127]) use it: A is a valid unsigned byte as is, and the
+`pmaddubsw` pair sums stay at most 2 * 127 * 127 = 32258, so they cannot
+saturate. The offset path would be wrong there, since (A + 128) * B can reach
+2 * 255 * 127. The 16x4 assembly has uncorrected twins
+(`case33_avxvnni_raw_16x4_xor`, `case33_avx2_raw_16x4_xor`,
+`case33_ssse3_raw_16x4_xor`), picked when no correction is passed, and the 8x16
+kernels skip a null compensation. `--simd-test` checks raw u8s8 against scalar
+with operands in [1, 127]. Proxy worker on a Core i9-12900K, 2048 x 2048
+attempts, 24 threads, constant-64 raw vs zero-B u8s8: AVX-VNNI 1277 vs
+1242 GMAC/s (+2.9%), AVX2 667 vs 661 (+0.9%), SSSE3 423 vs 414 (+2.2%).
+Exact s8s8 on the same constant-64 data reaches 866 GMAC/s (AVX-VNNI).
+
 ### DotProd byte arithmetic
 
 The DotProd path uses `vdotq_s32`. Each instruction consumes 16 signed bytes

@@ -323,7 +323,7 @@ reconnect:
     cp_fee_on_authorized();
     cp_api_set_pool(pool_host, pool_port, 1);
     if(cp_fee_enabled()){
-        printf("[fee] authorized as %s (debt=%llu / 100*T=%llu)\n",
+        printf("[fee] authorized as %s (debt=%llu / 100*W=%llu)\n",
                cp_fee_next_is_dev() ? "DEV FEE wallet" : "your wallet",
                (unsigned long long)cp_fee_debt(),
                (unsigned long long)cp_fee_threshold());

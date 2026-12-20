@@ -74,6 +74,12 @@ if(BUILD_TESTING AND NOT CP_CUDA_BACKEND_ONLY)
         target_link_libraries(cp_tcp_test PRIVATE ws2_32)
     endif()
     add_test(NAME cp_tcp COMMAND cp_tcp_test)
+    add_executable(cp_proxy_test tests/cp_proxy_test.cpp)
+    target_include_directories(cp_proxy_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/proxy)
+    if(WIN32)
+        target_link_libraries(cp_proxy_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME cp_proxy COMMAND cp_proxy_test)
     add_executable(cp_cli_test tests/cp_cli_test.cpp)
     target_include_directories(cp_cli_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME cp_cli COMMAND cp_cli_test)
@@ -86,6 +92,9 @@ if(BUILD_TESTING AND NOT CP_CUDA_BACKEND_ONLY)
     add_executable(cp_onchip_order_test tests/cp_onchip_order_test.cpp)
     target_include_directories(cp_onchip_order_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME cp_onchip_order COMMAND cp_onchip_order_test)
+    add_executable(cp_fee_test tests/cp_fee_test.cpp src/common/cp_fee.cpp)
+    target_include_directories(cp_fee_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME cp_fee COMMAND cp_fee_test)
 endif()
 if(CP_ENABLE_CUDA AND CP_CUDA_BACKEND)
     set(CMAKE_CUDA_STANDARD 17)
@@ -113,6 +122,8 @@ set(CP_COMMON_SOURCES
     src/common/cp_api.cpp
     src/common/cp_worker.cpp
     src/common/cp_noise.c
+    src/proxy/cp_proxy_host.cpp
+    src/proxy/cp_proxy_worker.cpp
     src/qpow/cpu/miner.cpp
 )
 
@@ -127,6 +138,7 @@ set(CP_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/src/pearl/wgpu
     ${CMAKE_SOURCE_DIR}/src/pearl/hexagon
     ${CMAKE_SOURCE_DIR}/src/pearl/intel_npu
+    ${CMAKE_SOURCE_DIR}/src/proxy
     ${CMAKE_SOURCE_DIR}/src/qpow/opencl
     ${CMAKE_SOURCE_DIR}/src/qpow/cuda
     ${CMAKE_SOURCE_DIR}/src/qpow/include

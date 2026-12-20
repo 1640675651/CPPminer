@@ -17,7 +17,8 @@ typedef enum {
     CP_BACKEND_ONEDNN = 4,
     CP_BACKEND_WGPU   = 5,
     CP_BACKEND_HEXAGON = 6,
-    CP_BACKEND_INTEL_NPU = 7
+    CP_BACKEND_INTEL_NPU = 7,
+    CP_BACKEND_PROXY = 8 /* remote workers over TCP (cp_proxy.h) */
 } CpBackendId;
 
 /* Compile-time availability (1 if linked). */
@@ -28,6 +29,7 @@ int cp_worker_has_onednn(void);
 int cp_worker_has_wgpu(void);
 int cp_worker_has_hexagon(void);
 int cp_worker_has_intel_npu(void);
+int cp_worker_has_proxy(void);
 
 const char* cp_worker_backend_name(void);
 CpBackendId cp_worker_backend_id(void);
@@ -146,6 +148,8 @@ void cp_worker_free_host_signal_a(int8_t* p);
 /* Worker generates noisy matrices internally (CPU zero-B). */
 int cp_worker_worker_handles_matrix_prep(void);
 void cp_worker_begin_job(const uint8_t job_key[32], int m, int n, uint32_t cert_version);
+/* The mining loop left the job (new job, fee switch, reconnect, stop). Proxy: cancel remote work. */
+void cp_worker_end_job(void);
 
 /* Default tile layout for proof build (matches CP_TILE_LAYOUT_* in cp_proof.h). */
 int cp_worker_default_tile_layout(void);
@@ -182,6 +186,15 @@ int cp_worker_supports_share_witness(void);
 /* Rows of the committed (proven) A for a scan of m rows: m + 1 when the backend appends a dummy row
  * that the GEMM never reads (gemmstone constant-64 mode), else m. */
 int cp_worker_proof_rows(int m);
+/* Rows to allocate for the host signal A when the job shape has m rows. Proxy: at least
+ * --proxy-max-m, since each remote worker may mine its own shape. Everyone else: m. */
+int cp_worker_host_signal_rows(int m);
+/* After a hit: the attempt shape the hit was mined at. Leaves *m / *n unchanged when it is the job
+ * shape (every backend but proxy, whose workers each choose a shape). */
+void cp_worker_hit_shape(int* m, int* n);
+/* After a hit: a signal B^T the backend keeps alive for this hit's proof (proxy const64: all 64),
+ * or NULL for the usual B^T. */
+const int8_t* cp_worker_hit_bt(void);
 /* Non-zero when the miner must keep a host signal B^T (h_BpT_global). Zero when B^T is always
  * all-zero and proofs pass bt=NULL to cp_proof_build, or when shares use device witnesses. */
 int cp_worker_needs_host_bt(void);

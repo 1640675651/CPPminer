@@ -608,3 +608,143 @@ extern "C" int cp_cpu_worker_mine_attempt(
     cp_log_attempt_timing("cpu", prep_sec, scan_sec, tiles_done, 0.0);
     return 0;
 }
+
+/* ---- proxy worker: scan an assignment given by a remote host ---- */
+namespace {
+struct RemoteJob {
+    uint8_t b_noise[32]{};
+    int m = 0;
+    int n = 0;
+    int const64 = 0;
+    int ready = 0;
+    std::vector<int8_t> sig; /* sparse1: all-zero signal A except one row; const64: all 64 */
+    int sig_row = -1;
+    int sig_const64 = 0;
+    std::vector<int8_t> bt64; /* const64: signal B^T, all 64 */
+} g_remote;
+} /* namespace */
+
+extern "C" int cp_cpu_worker_scan_remote(int const64, int m, int n, const uint8_t seed8[8],
+                                         const uint8_t a_noise[32], const uint8_t b_noise[32],
+                                         const uint32_t bound_le[8], uint32_t first,
+                                         uint32_t count, uint32_t* hits, int max_hits,
+                                         int* n_hits, int (*stop)(void*), void* stop_ctx)
+{
+    if(n_hits) *n_hits = 0;
+    const int c64 = const64 ? 1 : 0;
+    if(m <= 0 || n <= 0 || m % 16 != 0 || n % 16 != 0 || (!c64 && !seed8))
+        return -3;
+    const int cols16 = n / 16;
+    const uint64_t total = (uint64_t)(m / 16) * (uint64_t)cols16;
+    if((uint64_t)first + count > total || count == 0)
+        return -3;
+    /* The GEMM works in 128x128 macro blocks. Noise depends only on the row or column index and the
+     * signal row only on m, so a padded M x N scan computes the same values for every real tile;
+     * tiles in the padding are ignored. */
+    const int mp = (m + Case33GemmXor::kMacroM - 1) / Case33GemmXor::kMacroM * Case33GemmXor::kMacroM;
+    const int np = (n + Case33GemmXor::kMacroN - 1) / Case33GemmXor::kMacroN * Case33GemmXor::kMacroN;
+
+    /* Noisy B: once per (profile, b_noise, m, n). */
+    if(!(g_remote.ready && g_remote.m == mp && g_remote.n == np && g_remote.const64 == c64 &&
+         memcmp(g_remote.b_noise, b_noise, 32) == 0)){
+        g_zero_b.ready = 0; /* the local mining cache no longer matches the GEMM's B */
+        g_remote.ready = 0;
+        g_gemm.reset();
+        /* const64 operands are 64 + noise in [1, 127] on both sides: A is a valid u8 as is, so
+         * the u8s8 kernels run without the +128 offset and its compensation (RawU8S8). The
+         * offset path would be wrong here: (A + 128) x B can saturate vpmaddubsw's 16-bit pair
+         * sums. CP_PROXY_C64_EXACT=1 uses exact s8s8 instead (A/B checks). */
+        static const bool c64_exact = [] {
+            const char* e = getenv("CP_PROXY_C64_EXACT");
+            return e && atoi(e) != 0;
+        }();
+        g_gemm.set_int8_mode(!c64 ? Case32Int8Mode::FastU8S8
+                                  : c64_exact ? Case32Int8Mode::ExactS8S8 : Case32Int8Mode::RawU8S8);
+        apply_prepack_mode_to_gemm();
+        apply_simd_to_gemm();
+        const int8_t* bt_sig = NULL;
+        if(c64){
+            g_remote.bt64.assign((size_t)np * (size_t)K_DIM, 64);
+            bt_sig = g_remote.bt64.data();
+        } else {
+            std::vector<int8_t>().swap(g_remote.bt64);
+        }
+        g_zero_b.B_noisy.resize((size_t)np * (size_t)K_DIM);
+        if(g_prepack_mode == CP_PREPACK_FUSED){
+            if(!g_gemm.prepare_job_b(mp, np, K_DIM, &g_zero_b.B_noisy, bt_sig, b_noise, R_RANK))
+                return -2;
+        } else {
+            if(pearl_build_noisy_b(np, K_DIM, R_RANK, b_noise, bt_sig, g_zero_b.B_noisy.data()) != 0)
+                return -2;
+            if(!g_gemm.prepare_job_b(mp, np, K_DIM, &g_zero_b.B_noisy, NULL, NULL, R_RANK))
+                return -2;
+        }
+        memcpy(g_remote.b_noise, b_noise, 32);
+        g_remote.m = mp;
+        g_remote.n = np;
+        g_remote.const64 = c64;
+        g_remote.ready = 1;
+    }
+
+    /* Signal A. sparse1: zero, then this attempt's row. const64: 64 everywhere for every attempt
+     * (only a_noise changes; the host's dummy row lies past the scanned rows). */
+    const size_t szA = (size_t)mp * (size_t)K_DIM;
+    if(g_remote.sig.size() != szA || g_remote.sig_const64 != c64){
+        g_remote.sig.assign(szA, c64 ? 64 : 0);
+        g_remote.sig_row = -1;
+        g_remote.sig_const64 = c64;
+    } else if(!c64 && g_remote.sig_row >= 0){
+        memset(g_remote.sig.data() + (size_t)g_remote.sig_row * K_DIM, 0, K_DIM);
+    }
+    if(!c64){
+        int row = -1;
+        if(pearl_fill_random_a_row(seed8, 8, m, K_DIM, g_remote.sig.data(), &row) != 0)
+            return -2;
+        g_remote.sig_row = row;
+    }
+    g_a_sig_hashed = NULL; /* the local mining path rehashes its own buffer from scratch */
+    g_A_noisy.resize(szA);
+    if(g_prepack_mode == CP_PREPACK_FUSED){
+        if(!g_gemm.prepare_attempt_a(&g_A_noisy, g_remote.sig.data(), a_noise, R_RANK))
+            return -2;
+    } else {
+        if(pearl_build_noisy_a(mp, K_DIM, R_RANK, a_noise, g_remote.sig.data(), g_A_noisy.data()) != 0)
+            return -2;
+        if(!g_gemm.prepare_attempt_a(&g_A_noisy, NULL, NULL, R_RANK))
+            return -2;
+    }
+    if(!g_gemm.available())
+        return -2;
+
+    uint32_t a_key8[8];
+    memcpy(a_key8, a_noise, 32);
+    std::mutex hit_mu;
+    int found = 0;
+    std::atomic<bool> stopped{false};
+    const uint64_t lo = first, hi = (uint64_t)first + count;
+    /* The GEMM scans the whole attempt; tiles outside the range are skipped for the jackpot. */
+    const bool ok = g_gemm.scan_tiles(
+        [&](const uint32_t* milestone_xor, int t_rows, int t_cols) -> bool {
+            if(t_rows >= m || t_cols >= n) return true;
+            const uint64_t unit = (uint64_t)(t_rows / 16) * (uint64_t)cols16 + (uint64_t)(t_cols / 16);
+            if(unit < lo || unit >= hi) return true;
+            if(cp_jackpot::tile_beats_target(milestone_xor, Case33GemmXor::kNumMilestones, a_key8,
+                                             bound_le)){
+                std::lock_guard<std::mutex> lk(hit_mu);
+                if(found < max_hits && hits) hits[found] = (uint32_t)unit;
+                found++;
+            }
+            return true;
+        },
+        [&]() -> bool {
+            if(stopped.load(std::memory_order_relaxed)) return true;
+            if(stop && stop(stop_ctx)){
+                stopped.store(true);
+                return true;
+            }
+            return false;
+        });
+    if(n_hits) *n_hits = found;
+    if(stopped.load()) return 1;
+    return ok ? 0 : -2;
+}

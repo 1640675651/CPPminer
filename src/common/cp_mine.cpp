@@ -25,7 +25,7 @@ void cp_mine_allow_8x8_fallback(int on)
 
 void cp_mine_init_host_buffers(void)
 {
-    size_t szAp = (size_t)g_m_active * K_DIM;
+    size_t szAp = (size_t)cp_worker_host_signal_rows(g_m_active) * K_DIM;
     size_t szBpT = (size_t)g_n_active * K_DIM;
     /* Zero once at launch: OpenCL/oneDNN/wgpu zero-B keep B^T as committed zeros; the CPU's
      * one-row and Hexagon's per-column A writes assume the rest of A stays in [-64, 63].
@@ -116,7 +116,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     cp_path_to_posix(proof_path);
 
     double t0 = cp_now_sec();
-    const size_t szAp = static_cast<size_t>(g_m_active) * K_DIM;
+    const size_t szAp = static_cast<size_t>(cp_worker_host_signal_rows(g_m_active)) * K_DIM;
     const size_t szBpT = static_cast<size_t>(g_n_active) * K_DIM;
     int8_t *h_A_scan = NULL;
     int8_t *h_B_scan = NULL;
@@ -136,6 +136,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     double t_prev_share = 0.0;
     /* Start of the first attempt: the progress line's rate leaves out the job setup. */
     double t_attempts0 = 0.0;
+    int fee_scan_logged = 0;
 
     /* These are assigned inside the scope below so that early goto job_done
      * does not cross initializations (GCC 15 C++17 strictness). */
@@ -188,6 +189,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     }
 
     t_attempts0 = cp_now_sec();
+    fee_scan_logged = 0;
     for (;;) {
         if (cp_job_should_cancel()) {
             printf("[pearl] job cancelled\n");
@@ -204,10 +206,13 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
             rc = CP_JOB_FEE_SWITCH;
             goto job_done;
         }
-        if (cp_fee_next_is_dev()) {
-            printf("[fee] scanning under developer wallet (debt=%llu, T=%llu)\n",
+        if (cp_fee_next_is_dev() && !fee_scan_logged) {
+            /* once per job: a fee window can be hundreds of attempts */
+            fee_scan_logged = 1;
+            printf("[fee] scanning under developer wallet (debt=%llu, T=%llu, W=%llu)\n",
                    (unsigned long long)cp_fee_debt(),
-                   (unsigned long long)cp_fee_tiles_per_matrix());
+                   (unsigned long long)cp_fee_tiles_per_matrix(),
+                   (unsigned long long)cp_fee_window());
             fflush(stdout);
         }
         if (g_max_nonce > 0 && nonce >= (uint64_t)g_max_nonce) {
@@ -413,12 +418,19 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
                     goto job_done;
                 }
             }
+            /* proxy: each remote worker mines its own shape; prove at the hit's */
+            int hit_m = g_m_active;
+            int hit_n = g_n_active;
+            cp_worker_hit_shape(&hit_m, &hit_n);
             const CpShareHit hit = {nonce,
                                     t_rows,
                                     t_cols,
                                     tiles_since_prev,
                                     interval_sec,
-                                    handoff_bt};
+                                    handoff_bt,
+                                    hit_m != g_m_active || hit_n != g_n_active ? hit_m : 0,
+                                    hit_m != g_m_active || hit_n != g_n_active ? hit_n : 0,
+                                    cp_worker_hit_bt()};
             if (cp_share_queue_enqueue_hit(g_share_queue, &hit, header, hlen, job_id, target_hex,
                                            &h_Ap_global, szAp, &h_BpT_global, szBpT) != 0) {
                 fprintf(stderr, "[pearl] failed to enqueue share nonce=%llu\n",
@@ -445,6 +457,7 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
     }
 
 job_done:
+    cp_worker_end_job();
     if (g_share_queue) {
         cp_share_queue_end_job(g_share_queue);
         cp_share_queue_reclaim_matrices(g_share_queue, &h_Ap_global, &h_BpT_global);

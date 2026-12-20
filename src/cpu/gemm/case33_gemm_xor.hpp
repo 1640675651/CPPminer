@@ -110,11 +110,20 @@ struct Case33GemmXor {
 
 private:
     bool setup_dims_(int M, int N, int K);
+    /* u8 x s8 kernels: FastU8S8 (A + 128, compensated) or RawU8S8 (A as is). */
     bool use_fast_u8s8_() const {
-        return int8_mode_ == Case32Int8Mode::FastU8S8 &&
+        return (int8_mode_ == Case32Int8Mode::FastU8S8 ||
+                int8_mode_ == Case32Int8Mode::RawU8S8) &&
                (isa_used_ == Case33Isa::Avx512Vnni || isa_used_ == Case33Isa::AvxVnni ||
                 isa_used_ == Case33Isa::Avx512Bw || isa_used_ == Case33Isa::Avx2 ||
                 isa_used_ == Case33Isa::Sse);
+    }
+    /* The u8s8 kernels with A + 128 at prepack and the 128 * sum(B) compensation. */
+    bool offset_u8s8_() const {
+        return use_fast_u8s8_() && int8_mode_ == Case32Int8Mode::FastU8S8;
+    }
+    const int32_t *b_comp_or_null_() const {
+        return b_comp_ms_.empty() ? nullptr : b_comp_ms_.data();
     }
     void update_backend_label_();
     bool fused_noisy_prepack_a_(const int8_t *a_signal, const uint8_t *a_noise_seed,

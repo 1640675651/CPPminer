@@ -1,0 +1,36 @@
+{
+  "header": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344454647ffff001d",
+  "config": "0010000080000000000f00000000000f000000000000000000000000000000000000000000000000000000000000000000000000",
+  "pool_target_be": "00000255aa008f31bec2ad4a2983602a6c9a357a258b60735142f55fa5a3b933",
+  "job_key": "3902063d78bd0e6450216b670414434a669bb339a7d539b7c1bc3166d421ed2a",
+  "sparse_row": 17,
+  "tiles": [
+    {
+      "tile": 1,
+      "row": 0,
+      "col": 16,
+      "first_xor": "ffffaac0",
+      "last_xor": "fffdbbc7",
+      "transcript": "f38ea60a459313e1dfc455fa9e04f711125d8f060bc87cf68f5b60f94461130fcdade5e353d46dcb574ac8c06ee8f1356de883db1093002ac12e97efc77ba5c0",
+      "digest": "f394aeb35757c668ed08bf90a20a32aa6bfe511a44604a7032b129b9093fe4ae"
+    },
+    {
+      "tile": 2,
+      "row": 16,
+      "col": 0,
+      "first_xor": "ffff32e9",
+      "last_xor": "00024b02",
+      "transcript": "aeea5ce61d7200e2efcfbeff64ddf4ea1b4ede2d123dd51fbe342610dfea6bc3616a1cdfcbb134c4593eae209d1675cdda673e2e7a501037b9f34fc8fdf495d3",
+      "digest": "85fbb8d08a35c759e6a3844aab8bd0da626cc127bdbe7100162ecb2be22314ea"
+    },
+    {
+      "tile": 3,
+      "row": 16,
+      "col": 16,
+      "first_xor": "00004913",
+      "last_xor": "0000aab3",
+      "transcript": "7a3f23094f3b9df59fb07a0d0d0fb806b3e83fe11263cf0a61c08e2f4b31953b097538c8ccec00106596470bab00512e67f242d4e86690051c15c62db38aac21",
+      "digest": "af002b933b5afa552f143507b658a257a3c9a6023698a2d42aec1bf308a05a25"
+    }
+  ]
+}

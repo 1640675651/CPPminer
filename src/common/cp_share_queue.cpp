@@ -30,6 +30,8 @@ struct ShareSnapshot {
     int t_cols = -1;
     uint64_t tiles_since_prev = 0;
     double interval_sec = 0.0;
+    int m = 0; /* proven shape when it differs from the job's (CpShareHit), else 0 */
+    int n = 0;
 
     char job_key[320]{};
     char job_id[128]{};
@@ -42,6 +44,7 @@ struct ShareSnapshot {
     int8_t *bt_sig = nullptr;
     size_t sz_bt = 0;
     int bt_owned = 0;
+    const int8_t *bt_shared = nullptr; /* borrowed B^T (CpShareHit.bt_shared) */
     /* Set instead of a_sig/bt_sig when the backend proves from device sub-roots. */
     CpShareWitness *witness = nullptr;
 };
@@ -146,6 +149,9 @@ static void share_snapshot_delete(ShareSnapshot *snap) {
 }
 
 static const int8_t *share_bt_for_proof(const ShareSnapshot *snap) {
+    if (snap->bt_shared) {
+        return snap->bt_shared;
+    }
     if (snap->bt_owned && snap->bt_sig) {
         return snap->bt_sig;
     }
@@ -175,6 +181,8 @@ static const uint8_t *mining_cfg_for_layout(int tile_layout) {
 
 static int build_snapshot_proof(const ShareSnapshot *snap, const CpShareJobCtx &job_ctx,
                                 char *b64, char *errbuf, size_t errcap) {
+    const int m = snap->m > 0 ? snap->m : job_ctx.m;
+    const int n = snap->n > 0 ? snap->n : job_ctx.n;
     const CpShareWitness *w = snap->witness;
     if (w) {
         const CpMatrixWitness a = {w->a_subroots, w->a_num_subroots, w->a_blocks,
@@ -185,14 +193,14 @@ static int build_snapshot_proof(const ShareSnapshot *snap, const CpShareJobCtx &
                                     w->bt_num_subroots ? w->bt_root : nullptr};
         return cp_proof_build_witness(snap->header, (size_t)snap->header_len,
                                       mining_cfg_for_layout(w->tile_layout), 52, &a, &bt,
-                                      job_ctx.m, job_ctx.n, K_DIM, R_RANK, snap->t_rows,
+                                      m, n, K_DIM, R_RANK, snap->t_rows,
                                       snap->t_cols, w->tile_layout, b64, PLAIN_PROOF_B64_MAX,
                                       errbuf, errcap);
     }
     const int tile_layout = cp_worker_proof_tile_layout();
     return cp_proof_build(snap->header, (size_t)snap->header_len,
                           mining_cfg_for_layout(tile_layout), 52, snap->a_sig,
-                          share_bt_for_proof(snap), job_ctx.m, job_ctx.n, K_DIM, R_RANK,
+                          share_bt_for_proof(snap), m, n, K_DIM, R_RANK,
                           snap->t_rows, snap->t_cols, tile_layout, b64, PLAIN_PROOF_B64_MAX,
                           errbuf, errcap);
 }
@@ -533,6 +541,9 @@ static ShareSnapshot *new_snapshot(const CpShareQueue *q, const CpShareHit *hit,
     snap->t_cols = hit->t_cols;
     snap->tiles_since_prev = hit->tiles_since_prev;
     snap->interval_sec = hit->interval_sec;
+    snap->m = hit->m;
+    snap->n = hit->n;
+    snap->bt_shared = hit->bt_shared;
 
     strncpy(snap->job_id, job_id, sizeof(snap->job_id) - 1);
     snap->job_id[sizeof(snap->job_id) - 1] = '\0';

@@ -32,6 +32,13 @@ typedef struct CpShareHit {
     double interval_sec;
     /* If non-zero, also hand off B (bt_io). Zero-B GPU paths leave B shared as zeros. */
     int handoff_bt;
+    /* Proven shape of this hit when it differs from the job's (proxy workers each choose one);
+     * 0 = use CpShareJobCtx m / n. */
+    int m;
+    int n;
+    /* Borrowed signal B^T for this proof (kept alive by the backend until shutdown), or NULL for
+     * the usual one (handed-off B^T, else the shared h_BpT_global). Proxy const64 hits. */
+    const int8_t *bt_shared;
 } CpShareHit;
 
 /* Last processed share outcome (after end_job / drain). */

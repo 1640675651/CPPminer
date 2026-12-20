@@ -4,3 +4,6 @@
 *.patch -text
 # cmd.exe expects CRLF in batch files (labels and goto can misparse with LF).
 *.bat text eol=crlf
+# Byte-exact protocol fixtures: docs/proxy/conformance.py compares them bytewise.
+docs/proxy/*.ndjson text eol=lf
+docs/proxy/*.json text eol=lf

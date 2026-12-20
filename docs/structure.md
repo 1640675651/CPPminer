@@ -54,6 +54,8 @@ A transparent **1%** developer fee uses a **tile-debt** schedule:
 
 - `T` = hash tiles in one full matrix scan for the active backend/layout/dims; CPU/OpenCL use the selected contiguous tile shape; CUDA periodic/CUTLASS may differ).
 - User scans: `debt += tiles` (including cancelled partial scans).
-- When `debt >= 100*T`, reconnect and mine under the developer wallet.
-- Fee scans: `debt -= 100 * tiles`; leave fee mode when `debt < 100*T`.
+- Fee window `W` = the fewest whole matrices (at least one) that take 10 s at the miner's measured user rate. The rate is the user tiles per second since the last fee cycle; the first fee cycle waits until 5 s of user work has been timed.
+- When `debt >= 100*W`, reconnect and mine under the developer wallet.
+- Fee scans: `debt -= 100 * tiles`; leave fee mode when `debt < 100*T` (so about `W` tiles of fee work, never a partial matrix).
+- The fee stays 1%, but a fast miner switches wallets about once per 1000 s instead of once per 100 matrices; each switch costs a reconnect. Quantus uses a fixed 10 s turn instead.
 - Seed `debt = 50*T` so the first fee cycle is centered in the period.
