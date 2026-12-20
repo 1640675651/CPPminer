@@ -1086,6 +1086,10 @@ extern "C" int cp_worker_proof_rows(int m)
     if(cp_worker_backend_id() == CP_BACKEND_ONEDNN)
         return cp_onednn_worker_proof_rows(m);
 #endif
+#if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
+    if(cp_worker_backend_id() == CP_BACKEND_CPU)
+        return cp_cpu_worker_proof_rows(m);
+#endif
     return m;
 }
 
@@ -1093,6 +1097,11 @@ extern "C" int cp_worker_host_signal_rows(int m)
 {
     if(cp_worker_backend_id() == CP_BACKEND_PROXY)
         return cp_proxy_host_signal_rows(m);
+#if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
+    /* constant-64: the host A also holds the entropy row */
+    if(cp_worker_backend_id() == CP_BACKEND_CPU)
+        return cp_cpu_worker_proof_rows(m);
+#endif
     return m;
 }
 
@@ -1107,6 +1116,15 @@ extern "C" const int8_t* cp_worker_hit_bt(void)
     if(cp_worker_backend_id() == CP_BACKEND_PROXY)
         return cp_proxy_host_last_hit_bt();
     return NULL;
+}
+
+extern "C" int cp_worker_proof_bt_fill(void)
+{
+#if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
+    if(cp_worker_backend_id() == CP_BACKEND_CPU)
+        return cp_cpu_worker_signal_bt_fill();
+#endif
+    return 0;
 }
 
 extern "C" int cp_worker_needs_host_bt(void)

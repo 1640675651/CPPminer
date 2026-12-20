@@ -247,13 +247,36 @@ pub fn matrix_subroots(data: &[u8], key: Digest) -> Vec<Digest> {
 
 /// Sub-roots of an all-zero `rows x cols` matrix, hashed block by block without materializing it.
 pub fn zero_subroots(rows: usize, cols: usize, key: Digest) -> Vec<Digest> {
-    let pad_len = padded_chunk_len(rows * cols);
-    let zero_block = vec![0u8; BLOCK_BYTES];
+    const_subroots(rows, cols, key, 0)
+}
+
+/// Block `b` (`BLOCK_BYTES`, zero-padded) of a `len`-byte matrix whose every byte is `fill`.
+pub fn const_block(len: usize, b: usize, fill: u8) -> Vec<u8> {
+    let start = b * BLOCK_BYTES;
+    let mut block = vec![0u8; BLOCK_BYTES];
+    if len > start {
+        let n = (len - start).min(BLOCK_BYTES);
+        block[..n].fill(fill);
+    }
+    block
+}
+
+/// Sub-roots of a `rows x cols` matrix whose every byte is `fill`, without materializing it.
+pub fn const_subroots(rows: usize, cols: usize, key: Digest, fill: u8) -> Vec<Digest> {
+    let len = rows * cols;
+    let pad_len = padded_chunk_len(len);
+    let full_block = vec![fill; BLOCK_BYTES];
     (0..pad_len.div_ceil(BLOCK_BYTES))
         .into_par_iter()
         .map(|b| {
-            let len = (pad_len - b * BLOCK_BYTES).min(BLOCK_BYTES);
-            subtree_cv(&key, b, &zero_block[..len])
+            let start = b * BLOCK_BYTES;
+            let end = (start + BLOCK_BYTES).min(pad_len);
+            if end <= len {
+                subtree_cv(&key, b, &full_block[..end - start])
+            } else {
+                // the tail block: fill up to len, zero padding after it
+                subtree_cv(&key, b, &const_block(len, b, fill)[..end - start])
+            }
         })
         .collect()
 }

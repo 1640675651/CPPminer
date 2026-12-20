@@ -522,9 +522,16 @@ void pearl_commitment_seeds(const uint8_t job_key[32],
     }
 }
 
+static int pearl_keyed_matrix_digest_chunks_fill(const uint8_t* data, size_t raw_len,
+                                                 size_t pad_len, uint8_t fill,
+                                                 const uint8_t job_key[32], uint8_t out[32]);
+
 static int pearl_keyed_matrix_digest_chunks(const uint8_t* data, size_t raw_len,
                                             size_t pad_len,
-                                            const uint8_t job_key[32], uint8_t out[32]);
+                                            const uint8_t job_key[32], uint8_t out[32])
+{
+    return pearl_keyed_matrix_digest_chunks_fill(data, raw_len, pad_len, 0, job_key, out);
+}
 
 void pearl_keyed_matrix_digest(const uint8_t* data, size_t len,
                                const uint8_t job_key[32], uint8_t out[32])
@@ -558,19 +565,22 @@ static void pearl_keyed_chunk_cv_cpu(const uint8_t key[32], uint64_t chunk_idx,
     store_cv_words(cv_out, cv);
 }
 
-static int pearl_keyed_matrix_digest_chunks(const uint8_t* data, size_t raw_len,
-                                            size_t pad_len,
-                                            const uint8_t job_key[32], uint8_t out[32])
+/* Keyed Merkle digest of raw_len bytes zero-padded to pad_len. data = NULL: every one of the
+ * raw_len bytes is fill (a constant matrix, never materialized). */
+static int pearl_keyed_matrix_digest_chunks_fill(const uint8_t* data, size_t raw_len,
+                                                 size_t pad_len, uint8_t fill,
+                                                 const uint8_t job_key[32], uint8_t out[32])
 {
     if(pad_len == 0 || (pad_len % B3_CHUNK) != 0) return -1;
     int num_chunks = (int)(pad_len / B3_CHUNK);
     if(num_chunks == 1){
         uint8_t chunk[B3_CHUNK];
         memset(chunk, 0, B3_CHUNK);
-        if(data && raw_len > 0){
+        if(raw_len > 0){
             size_t n = raw_len;
             if(n > B3_CHUNK) n = B3_CHUNK;
-            memcpy(chunk, data, n);
+            if(data) memcpy(chunk, data, n);
+            else memset(chunk, fill, n);
         }
         blake3_digest(chunk, pad_len, job_key, out);
         return 0;
@@ -587,10 +597,11 @@ static int pearl_keyed_matrix_digest_chunks(const uint8_t* data, size_t raw_len,
         uint8_t chunk[B3_CHUNK];
         size_t off = (size_t)i * B3_CHUNK;
         memset(chunk, 0, B3_CHUNK);
-        if(data && off < raw_len){
+        if(off < raw_len){
             size_t n = raw_len - off;
             if(n > B3_CHUNK) n = B3_CHUNK;
-            memcpy(chunk, data + off, n);
+            if(data) memcpy(chunk, data + off, n);
+            else memset(chunk, fill, n);
         }
         pearl_keyed_chunk_cv_cpu(job_key, (uint64_t)i, chunk, B3_CHUNK,
                                  cvs + (size_t)i * BLAKE3_OUT_LEN);
@@ -1287,6 +1298,19 @@ void pearl_b_noise_seed_from_bt(const uint8_t job_key[32],
         rc = pearl_keyed_matrix_digest_chunks(NULL, 0, pad_b, job_key, hash_b);
     if(rc != 0){
         fprintf(stderr, "pearl_b_noise_seed_from_bt: digest failed\n");
+        exit(1);
+    }
+    pearl_b_noise_seed_from_root(job_key, hash_b, n, salted, b_noise_seed);
+}
+
+void pearl_b_noise_seed_from_const_bt(const uint8_t job_key[32], int8_t fill, int n, int k,
+                                      int salted, uint8_t b_noise_seed[32])
+{
+    size_t raw_b = (size_t)n * (size_t)k;
+    uint8_t hash_b[32];
+    if(pearl_keyed_matrix_digest_chunks_fill(NULL, raw_b, padded_chunk_len(raw_b), (uint8_t)fill,
+                                             job_key, hash_b) != 0){
+        fprintf(stderr, "pearl_b_noise_seed_from_const_bt: digest failed\n");
         exit(1);
     }
     pearl_b_noise_seed_from_root(job_key, hash_b, n, salted, b_noise_seed);

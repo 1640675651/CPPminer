@@ -28,10 +28,10 @@ void cp_mine_init_host_buffers(void)
     size_t szAp = (size_t)cp_worker_host_signal_rows(g_m_active) * K_DIM;
     size_t szBpT = (size_t)g_n_active * K_DIM;
     /* Zero once at launch: OpenCL/oneDNN/wgpu zero-B keep B^T as committed zeros; the CPU's
-     * one-row and Hexagon's per-column A writes assume the rest of A stays in [-64, 63].
-     * Do not re-zero per job/attempt.
+     * zero-B one-row and Hexagon's per-column A writes assume the rest of A stays in [-64, 63]
+     * (the CPU constant-64 signal sets its 64 rows itself). Do not re-zero per job/attempt.
      * Share-witness backends prove from device sub-roots and need neither buffer; CPU proves
-     * its all-zero B^T without one. */
+     * its constant (64 or zero) B^T without one. */
     if (!cp_worker_supports_share_witness()) {
         h_Ap_global = cp_worker_alloc_host_signal_a(szAp);
         if (!h_Ap_global) {
@@ -170,7 +170,8 @@ int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char 
         if (g_share_queue) {
             /* the proof covers the committed A, which may have a dummy row past the scanned ones */
             const CpShareJobCtx share_ctx = {sock, msg_id, cp_worker_proof_rows(g_m_active),
-                                             g_n_active, cert_version, hdr_path, proof_path};
+                                             g_n_active, cert_version, hdr_path, proof_path,
+                                             cp_worker_proof_bt_fill()};
             cp_share_queue_begin_job(g_share_queue, &share_ctx, job_key);
         }
 

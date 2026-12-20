@@ -18,6 +18,12 @@ void cp_cpu_worker_set_prepack_mode(CpPrepackMode mode);
 void cp_cpu_worker_set_inplace_prepack(int on);
 int cp_cpu_worker_set_simd_isa(CpSimdIsa isa);
 
+/* Rows of the committed signal A for an m-row attempt: m + 1 with the constant-64 signal (the
+ * unscanned entropy row m), m with zero-B (CP_CPU_ZERO_B=1). */
+int cp_cpu_worker_proof_rows(int m);
+/* Value of every signal B^T byte (never materialized): 64 with the constant-64 signal, 0 with zero-B. */
+int cp_cpu_worker_signal_bt_fill(void);
+
 int cp_cpu_worker_mine_attempt(
     const uint8_t* ab_seed, int ab_seed_len,
     const uint8_t job_key[32],

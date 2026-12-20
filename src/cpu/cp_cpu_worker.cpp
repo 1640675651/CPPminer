@@ -35,6 +35,21 @@ struct ZeroBCache {
     std::vector<int8_t> B_noisy;
 } g_zero_b;
 
+/* Constant-64 signal (default): signal A is 64 in rows 0..m-1 plus one random entropy row m that
+ * the GEMM never scans, and signal B^T is all 64, so the commitment covers m + 1 rows. Operands
+ * are then 64 + noise in [1, 127], which the u8s8 kernels take as is (RawU8S8: no +128 offset on
+ * A, no 128 * sum(B) compensation). CP_CPU_ZERO_B=1: the older zero-B signal (zero B^T, zero A
+ * except one random row per nonce, FastU8S8 with compensation). */
+static int const64_enabled(void)
+{
+    static int on = -1;
+    if(on < 0){
+        const char* v = getenv("CP_CPU_ZERO_B");
+        on = !(v && v[0] == '1');
+    }
+    return on;
+}
+
 /* Single copies: A scan buf; a_pre_/b_pre_ only in separate prepack mode. */
 static std::vector<int8_t> g_A_noisy;
 static Case33GemmXor g_gemm;
@@ -138,15 +153,25 @@ static int zero_b_prepare_job(const uint8_t job_key[32], int m, int n)
     g_zero_b.m = m;
     g_zero_b.n = n;
 
+    /* Constant-64 B^T is never materialized: the commitment hashes it as a constant stream, the
+     * B prep adds 64 to the noise, and the proof builds its sub-roots the same way. */
+    const int c64 = const64_enabled();
+
     g_gemm.reset();
-    g_gemm.set_int8_mode(Case32Int8Mode::FastU8S8);
+    g_gemm.set_int8_mode(c64 ? Case32Int8Mode::RawU8S8 : Case32Int8Mode::FastU8S8);
+    g_gemm.set_b_signal_fill(c64 ? 64 : 0);
     apply_prepack_mode_to_gemm();
     apply_simd_to_gemm();
 
     if(log_step) t_step = cp_now_sec();
-    pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted, g_zero_b.b_noise_seed);
+    if(c64)
+        pearl_b_noise_seed_from_const_bt(job_key, 64, n, K_DIM, g_zero_b.salted,
+                                         g_zero_b.b_noise_seed);
+    else
+        pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_zero_b.salted, g_zero_b.b_noise_seed);
     if(log_step){
-        printf("[gen]   zero-B b_noise_seed done in %.1fs\n", cp_now_sec() - t_step);
+        printf("[gen]   %s b_noise_seed done in %.1fs\n", c64 ? "constant-64" : "zero-B",
+               cp_now_sec() - t_step);
         fflush(stdout);
     }
 
@@ -163,6 +188,16 @@ static int zero_b_prepare_job(const uint8_t job_key[32], int m, int n)
             g_zero_b.ready = 0;
             return cp_job_should_cancel() ? -1 : -2;
         }
+        if(c64){
+            /* signal 64 + noise in [-63, 63]: stays in [1, 127] */
+            int8_t* b = g_zero_b.B_noisy.data();
+            const long long nb = (long long)szB;
+            long long i;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(i = 0; i < nb; i++) b[i] = (int8_t)(b[i] + 64);
+        }
 
         if(!g_gemm.prepare_job_b(m, n, K_DIM, &g_zero_b.B_noisy, NULL, NULL, R_RANK)){
             g_zero_b.ready = 0;
@@ -172,7 +207,8 @@ static int zero_b_prepare_job(const uint8_t job_key[32], int m, int n)
     }
 
     if(log_step){
-        printf("[gen]   zero-B job setup done in %.1fs\n", cp_now_sec() - t0);
+        printf("[gen]   %s job setup done in %.1fs\n", c64 ? "constant-64" : "zero-B",
+               cp_now_sec() - t0);
         fflush(stdout);
     }
 
@@ -190,7 +226,7 @@ static int zero_b_prepare_attempt(
     (void)ab_seed;
     (void)ab_seed_len;
     if(!h_A_sig){
-        fprintf(stderr, "[cpu] zero-B requires h_Ap_global (A_sig buffer)\n");
+        fprintf(stderr, "[cpu] mining requires h_Ap_global (A_sig buffer)\n");
         return -2;
     }
 
@@ -199,8 +235,11 @@ static int zero_b_prepare_attempt(
             return -1;
     }
 
-    const size_t szA = (size_t)m * (size_t)K_DIM;
-    g_A_noisy.resize(szA);
+    /* Constant-64: the commitment and the proof cover the entropy row m too; the GEMM scans m. */
+    const int c64 = const64_enabled();
+    const int rows = c64 ? m + 1 : m;
+    const size_t szA = (size_t)rows * (size_t)K_DIM;
+    g_A_noisy.resize((size_t)m * (size_t)K_DIM);
 
     uint8_t a_rng[32];
     if(cp_random_bytes(a_rng, sizeof(a_rng)) != 0){
@@ -209,15 +248,24 @@ static int zero_b_prepare_attempt(
     }
 
     /* Only one random row changes per nonce: the values the full generator gives that row for
-     * this nonce's seed. The rest keeps earlier nonces' rows (zero from launch until written). */
+     * this nonce's seed. Zero-B: a random row of the m, the rest keeps earlier nonces' rows (zero
+     * from launch until written). Constant-64: the entropy row m; rows 0..m-1 are set to 64 when
+     * the buffer is new to this hash state and never change after that. */
     const int log_step = (m >= 65536) ? 1 : 0;
     const double t_sig = cp_now_sec();
     const int rowpoke = prep_rowpoke_enabled();
     const int incremental = rowpoke && g_a_sig_hashed == h_A_sig && g_a_sig_m == m;
     int row = -1;
     g_a_sig_hashed = NULL;
-    if(rowpoke ? pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig, &row) != 0
-               : pearl_generate_random_a(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig) != 0)
+    if(c64){
+        if(!incremental) memset(h_A_sig, 64, (size_t)m * K_DIM);
+        int r = -1;
+        if(pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), 1, K_DIM,
+                                   h_A_sig + (size_t)m * K_DIM, &r) != 0)
+            return -1;
+        row = m;
+    } else if(rowpoke ? pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig, &row) != 0
+                      : pearl_generate_random_a(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig) != 0)
         return -1;
     g_a_sig_hashed = h_A_sig;
     g_a_sig_m = m;
@@ -261,7 +309,7 @@ static int zero_b_prepare_attempt(
             printf("[gen]   random A + commitment (%zu chunks) %.1fs\n", rehashed, cp_now_sec() - t_sig);
         fflush(stdout);
     }
-    pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, hash_a, (uint32_t)m, g_zero_b.salted,
+    pearl_a_noise_seed_from_hash(g_zero_b.b_noise_seed, hash_a, (uint32_t)rows, g_zero_b.salted,
                                  a_key_out);
 
     if(g_prepack_mode == CP_PREPACK_FUSED){
@@ -300,8 +348,13 @@ extern "C" void cp_cpu_worker_begin_job(const uint8_t job_key[32], int m, int n,
         const char* b_desc = "noisy B + b_pre";
         if(g_prepack_mode == CP_PREPACK_FUSED || g_prepack_mode == CP_PREPACK_REUSE)
             b_desc = "B scan buf";
-        printf("[cpu] zero-B: cached %s for job (signal B^T = 0, prepack=%s, salted=%d)\n",
-               b_desc, prepack_mode_name(g_prepack_mode), g_zero_b.salted);
+        if(const64_enabled())
+            printf("[cpu] constant-64: cached %s for job (signal A, B^T = 64, entropy row %d, "
+                   "raw u8s8, prepack=%s, salted=%d)\n",
+                   b_desc, m, prepack_mode_name(g_prepack_mode), g_zero_b.salted);
+        else
+            printf("[cpu] zero-B: cached %s for job (signal B^T = 0, prepack=%s, salted=%d)\n",
+                   b_desc, prepack_mode_name(g_prepack_mode), g_zero_b.salted);
         fflush(stdout);
     }
 }
@@ -369,7 +422,7 @@ extern "C" int cp_cpu_worker_set_simd_isa(CpSimdIsa isa)
 
 extern "C" void cp_cpu_worker_init(void)
 {
-    g_gemm.set_int8_mode(Case32Int8Mode::FastU8S8);
+    g_gemm.set_int8_mode(const64_enabled() ? Case32Int8Mode::RawU8S8 : Case32Int8Mode::FastU8S8);
     apply_prepack_mode_to_gemm();
     apply_simd_to_gemm();
     if(!g_gemm.resolve_runtime_isa()) {
@@ -399,11 +452,22 @@ extern "C" void cp_cpu_worker_init(void)
     if(affinity_ok)
         cp_cpu_affinity_bind_openmp_pool();
     printf("[cpu] affinity: %s\n", cp_cpu_affinity_summary());
-    printf("[cpu] fused GEMM+XOR worker (contiguous %dx%d hash tiles, zero-B)\n",
-           Case33GemmXor::kTileRows, Case33GemmXor::kTileCols);
+    printf("[cpu] fused GEMM+XOR worker (contiguous %dx%d hash tiles, %s)\n",
+           Case33GemmXor::kTileRows, Case33GemmXor::kTileCols,
+           const64_enabled() ? "constant-64 signal, raw u8s8" : "zero-B");
     printf("[cpu] SIMD ISA: %s\n", simd_isa_label(g_gemm.isa_used(), g_gemm.sse_tile()));
     printf("[cpu] prepack mode: %s\n", prepack_mode_name(g_prepack_mode));
     fflush(stdout);
+}
+
+extern "C" int cp_cpu_worker_proof_rows(int m)
+{
+    return const64_enabled() ? m + 1 : m;
+}
+
+extern "C" int cp_cpu_worker_signal_bt_fill(void)
+{
+    return const64_enabled() ? 64 : 0;
 }
 
 extern "C" void cp_cpu_worker_shutdown(void)
@@ -660,6 +724,7 @@ extern "C" int cp_cpu_worker_scan_remote(int const64, int m, int n, const uint8_
         }();
         g_gemm.set_int8_mode(!c64 ? Case32Int8Mode::FastU8S8
                                   : c64_exact ? Case32Int8Mode::ExactS8S8 : Case32Int8Mode::RawU8S8);
+        g_gemm.set_b_signal_fill(0); /* the remote B^T signal is passed as a buffer */
         apply_prepack_mode_to_gemm();
         apply_simd_to_gemm();
         const int8_t* bt_sig = NULL;

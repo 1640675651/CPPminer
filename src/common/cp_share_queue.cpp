@@ -198,11 +198,12 @@ static int build_snapshot_proof(const ShareSnapshot *snap, const CpShareJobCtx &
                                       errbuf, errcap);
     }
     const int tile_layout = cp_worker_proof_tile_layout();
-    return cp_proof_build(snap->header, (size_t)snap->header_len,
-                          mining_cfg_for_layout(tile_layout), 52, snap->a_sig,
-                          share_bt_for_proof(snap), m, n, K_DIM, R_RANK,
-                          snap->t_rows, snap->t_cols, tile_layout, b64, PLAIN_PROOF_B64_MAX,
-                          errbuf, errcap);
+    const int8_t *bt = share_bt_for_proof(snap);
+    return cp_proof_build_fill(snap->header, (size_t)snap->header_len,
+                               mining_cfg_for_layout(tile_layout), 52, snap->a_sig, bt,
+                               bt ? 0 : job_ctx.bt_fill, m, n, K_DIM, R_RANK, snap->t_rows,
+                               snap->t_cols, tile_layout, b64, PLAIN_PROOF_B64_MAX, errbuf,
+                               errcap);
 }
 
 void CpShareQueueImpl::set_outcome(int outcome) {

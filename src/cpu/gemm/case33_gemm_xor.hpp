@@ -59,6 +59,9 @@ struct Case33GemmXor {
     static_assert(kNumMilestones == K_DIM / kKR, "one milestone per KR panel");
 
     void set_int8_mode(Case32Int8Mode mode) { int8_mode_ = mode; }
+    /* Fused B prep (prepare_job_b with a noise seed) given b_signal = NULL: every signal byte is
+     * this value, so a constant signal B^T (64 for constant-64 signals) needs no n x K buffer. */
+    void set_b_signal_fill(int8_t v) { b_signal_fill_ = v; }
     void set_prepack_mode(Case33PrepackMode mode) { prepack_mode_ = mode; }
     Case33PrepackMode prepack_mode() const { return prepack_mode_; }
     void set_inplace_prepack(bool on) {
@@ -137,6 +140,7 @@ private:
     const char *backend_ = "unavailable";
     int num_threads_ = 1;
     Case32Int8Mode int8_mode_ = Case32Int8Mode::FastU8S8;
+    int8_t b_signal_fill_ = 0;
     Case33Isa isa_pref_ = Case33Isa::Auto;
     Case33Isa isa_used_ = Case33Isa::Scalar;
     Case33SseTile sse_tile_ = Case33SseTile::R4C8;

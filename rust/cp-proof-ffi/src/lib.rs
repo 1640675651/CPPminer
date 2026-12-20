@@ -13,7 +13,8 @@ use pearl_blake3::{blake3_digest, MerkleProof};
 use serde::{Deserialize, Serialize};
 use verify::{jackpot_verify_detail, verify_plain_proof_with_pool_target};
 use witness::{
-    build_matrix_proof_in_place, build_matrix_proof_witness, needed_blocks, zero_subroots,
+    build_matrix_proof_in_place, build_matrix_proof_witness, const_block, const_subroots,
+    needed_blocks, zero_subroots,
     MatrixWitness, BLOCK_BYTES,
 };
 
@@ -181,15 +182,17 @@ fn encode_plain_proof(pp: &PlainProof) -> Result<String, String> {
     Ok(STANDARD.encode(bytes))
 }
 
-struct ZeroSubroots {
+struct ConstSubroots {
     key: [u8; 32],
     rows: usize,
     cols: usize,
+    fill: u8,
     subroots: Vec<[u8; 32]>,
 }
 
-/// One entry per job: every share of a job proves the same all-zero B^T.
-static ZERO_SUBROOTS: Mutex<Option<ZeroSubroots>> = Mutex::new(None);
+/// One entry per job: every share of a job proves the same constant B^T (all zero, or all 64
+/// with constant-64 signals).
+static CONST_SUBROOTS: Mutex<Option<ConstSubroots>> = Mutex::new(None);
 
 fn build_zero_matrix_proof(
     rows: usize,
@@ -197,19 +200,53 @@ fn build_zero_matrix_proof(
     key: [u8; 32],
     row_indices: &[usize],
 ) -> Result<MatrixMerkleProof, String> {
-    let mut cache = ZERO_SUBROOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let hit = matches!(&*cache, Some(c) if c.key == key && c.rows == rows && c.cols == cols);
+    build_const_matrix_proof(rows, cols, key, 0, row_indices)
+}
+
+/// Proof rows of a matrix whose every byte is `fill`, from per-job cached sub-roots and only the
+/// blocks holding the proven rows (built on the fly).
+fn build_const_matrix_proof(
+    rows: usize,
+    cols: usize,
+    key: [u8; 32],
+    fill: u8,
+    row_indices: &[usize],
+) -> Result<MatrixMerkleProof, String> {
+    let mut cache = CONST_SUBROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = matches!(&*cache,
+        Some(c) if c.key == key && c.rows == rows && c.cols == cols && c.fill == fill);
     if !hit {
-        *cache = Some(ZeroSubroots {
+        *cache = Some(ConstSubroots {
             key,
             rows,
             cols,
-            subroots: zero_subroots(rows, cols, key),
+            fill,
+            subroots: if fill == 0 {
+                zero_subroots(rows, cols, key)
+            } else {
+                const_subroots(rows, cols, key, fill)
+            },
         });
     }
+    let blocks: Option<Vec<(usize, Vec<u8>)>> = if fill == 0 {
+        None
+    } else {
+        let len = rows * cols;
+        let mut need = needed_blocks(rows, cols, row_indices);
+        if need.is_empty() {
+            need.push(0);
+        }
+        // single-block matrices read block 0 for the whole tree
+        if pearl_blake3::padded_chunk_len(len) <= witness::BLOCK_BYTES && !need.contains(&0) {
+            need.push(0);
+        }
+        Some(need.into_iter().map(|b| (b, const_block(len, b, fill))).collect())
+    };
     let witness = MatrixWitness {
         subroots: &cache.as_ref().unwrap().subroots,
-        blocks: None,
+        blocks: blocks
+            .as_ref()
+            .map(|v| v.iter().map(|(b, d)| (*b, d.as_slice())).collect::<BTreeMap<_, _>>()),
         expected_root: None,
     };
     Ok(MatrixMerkleProof {
@@ -219,11 +256,31 @@ fn build_zero_matrix_proof(
 }
 
 /// `bt = None` proves an all-zero B^T without a host copy of it.
+#[cfg(test)]
 fn build_plain_proof_b64(
     header: &[u8],
     mining_config: &[u8],
     a: &[i8],
     bt: Option<&[i8]>,
+    m: usize,
+    n: usize,
+    k: usize,
+    rank: usize,
+    t_rows: usize,
+    t_cols: usize,
+    layout: TileLayout,
+) -> Result<String, String> {
+    build_plain_proof_b64_fill(header, mining_config, a, bt, 0, m, n, k, rank, t_rows, t_cols, layout)
+}
+
+/// `bt = None` proves a B^T whose every byte is `bt_fill` without a host copy of it.
+#[allow(clippy::too_many_arguments)]
+fn build_plain_proof_b64_fill(
+    header: &[u8],
+    mining_config: &[u8],
+    a: &[i8],
+    bt: Option<&[i8]>,
+    bt_fill: u8,
     m: usize,
     n: usize,
     k: usize,
@@ -246,7 +303,7 @@ fn build_plain_proof_b64(
     let a_proof = build_matrix_proof(a, m, k, key, &a_rows).map_err(|e| format!("A: {e}"))?;
     let bt_proof = match bt {
         Some(bt) => build_matrix_proof(bt, n, k, key, &bt_rows),
-        None => build_zero_matrix_proof(n, k, key, &bt_rows),
+        None => build_const_matrix_proof(n, k, key, bt_fill, &bt_rows),
     }
     .map_err(|e| format!("B^T: {e}"))?;
     encode_plain_proof(&PlainProof {
@@ -338,6 +395,51 @@ pub unsafe extern "C" fn cp_proof_build(
     err: *mut u8,
     err_cap: usize,
 ) -> i32 {
+    cp_proof_build_fill(
+        header,
+        header_len,
+        mining_config,
+        config_len,
+        a,
+        bt,
+        0,
+        m,
+        n,
+        k,
+        rank,
+        t_rows,
+        t_cols,
+        tile_layout,
+        out_b64,
+        out_cap,
+        err,
+        err_cap,
+    )
+}
+
+/// `cp_proof_build` where a null `bt` is a B^T whose every byte is `bt_fill` (constant-64
+/// signals: 64), proven without a host copy from per-job cached sub-roots.
+#[no_mangle]
+pub unsafe extern "C" fn cp_proof_build_fill(
+    header: *const u8,
+    header_len: usize,
+    mining_config: *const u8,
+    config_len: usize,
+    a: *const i8,
+    bt: *const i8,
+    bt_fill: i32,
+    m: i32,
+    n: i32,
+    k: i32,
+    rank: i32,
+    t_rows: i32,
+    t_cols: i32,
+    tile_layout: i32,
+    out_b64: *mut u8,
+    out_cap: usize,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
     let err_slice = if err.is_null() || err_cap == 0 {
         None
     } else {
@@ -374,11 +476,12 @@ pub unsafe extern "C" fn cp_proof_build(
         Some(std::slice::from_raw_parts(bt, n * k))
     };
 
-    let b64 = match build_plain_proof_b64(
+    let b64 = match build_plain_proof_b64_fill(
         header_slice,
         config_slice,
         a_slice,
         bt_slice,
+        bt_fill as u8,
         m,
         n,
         k,
@@ -1222,6 +1325,42 @@ mod tests {
             build_plain_proof_b64(header, &config, &a, None, m, n, k, 128, t_rows, t_cols, layout)
                 .expect("null-B^T proof");
         assert_eq!(got, reference);
+    }
+
+    fn assert_fill_bt_matches(
+        m: usize,
+        n: usize,
+        t_rows: usize,
+        t_cols: usize,
+        layout: TileLayout,
+        header: &[u8],
+    ) {
+        let k = 4096;
+        let config = layout_config(layout, k);
+        let a = test_matrix(m, k, 7);
+        let bt64 = vec![64i8; n * k];
+        let reference =
+            reference_proof_b64(header, &config, &a, &bt64, m, n, k, 128, t_rows, t_cols, layout);
+        let got = build_plain_proof_b64_fill(
+            header, &config, &a, None, 64, m, n, k, 128, t_rows, t_cols, layout,
+        )
+        .expect("constant-64 B^T proof");
+        assert_eq!(got, reference);
+    }
+
+    #[test]
+    fn fill_bt_matches_constant_matrix() {
+        let h1: Vec<u8> = (0..76u8).collect();
+        let h2: Vec<u8> = (0..76u8).rev().collect();
+        // Multi-block with a partial tail, a cache hit, a new job key, then zero-B again
+        // (the cache holds one fill at a time).
+        assert_fill_bt_matches(128, 600, 0, 256, TileLayout::Scattered, &h1);
+        assert_fill_bt_matches(128, 600, 16, 160, TileLayout::Contiguous16x16, &h1);
+        assert_fill_bt_matches(128, 600, 0, 256, TileLayout::Scattered, &h2);
+        assert_null_bt_matches(128, 600, 0, 256, TileLayout::Scattered, &h2);
+        assert_fill_bt_matches(128, 600, 0, 256, TileLayout::Scattered, &h2);
+        // Single block.
+        assert_fill_bt_matches(16, 32, 8, 16, TileLayout::Contiguous, &h1);
     }
 
     #[test]

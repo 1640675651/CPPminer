@@ -199,6 +199,9 @@ incremental `PearlMatrixHash`, which rehashes the row's 4 chunks and their tree 
 nonce, a new job key or another buffer hashes everything. 131072^2 on an i9-12900K: prep 1.3 s (full
 regeneration) -> 0.12 s per attempt, against a 46 s scan; the old per-column writes changed chunks all
 over A and rehashed the whole matrix every nonce.
+With the constant-64 signal (the CPU default) the rewritten row is the entropy row m past the scanned
+rows: the m scanned rows are set to 64 once per buffer and never change, and only that row's chunks
+are rehashed. Zero-B (`CP_CPU_ZERO_B=1`) pokes a random row of the m as described above.
 `CP_CPU_PREP_CHECK=1` compares the incremental root with a full rehash every nonce;
 `CP_CPU_PREP_ROWPOKE=0` restores full regeneration.
 

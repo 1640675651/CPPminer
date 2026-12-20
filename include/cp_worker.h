@@ -195,6 +195,9 @@ void cp_worker_hit_shape(int* m, int* n);
 /* After a hit: a signal B^T the backend keeps alive for this hit's proof (proxy const64: all 64),
  * or NULL for the usual B^T. */
 const int8_t* cp_worker_hit_bt(void);
+/* Every byte of the signal B^T a proof without a B^T buffer covers: 64 for the CPU constant-64
+ * signal, else 0 (zero-B). */
+int cp_worker_proof_bt_fill(void);
 /* Non-zero when the miner must keep a host signal B^T (h_BpT_global). Zero when B^T is always
  * all-zero and proofs pass bt=NULL to cp_proof_build, or when shares use device witnesses. */
 int cp_worker_needs_host_bt(void);

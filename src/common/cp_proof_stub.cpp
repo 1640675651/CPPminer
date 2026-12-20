@@ -31,6 +31,31 @@ int cp_proof_build(
     return -1;
 }
 
+int cp_proof_build_fill(
+    const uint8_t* header,
+    size_t header_len,
+    const uint8_t* mining_config,
+    size_t config_len,
+    const int8_t* a,
+    const int8_t* bt,
+    int bt_fill,
+    int m,
+    int n,
+    int k,
+    int rank,
+    int t_rows,
+    int t_cols,
+    int tile_layout,
+    char* out_b64,
+    size_t out_cap,
+    char* err,
+    size_t err_cap)
+{
+    (void)bt_fill;
+    return cp_proof_build(header, header_len, mining_config, config_len, a, bt, m, n, k, rank,
+                          t_rows, t_cols, tile_layout, out_b64, out_cap, err, err_cap);
+}
+
 int cp_proof_witness_blocks(int tile_layout, int is_bt, int anchor, int rows, int k,
                             uint32_t* out_idx, size_t cap)
 {

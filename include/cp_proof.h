@@ -49,6 +49,28 @@ int cp_proof_build(
     char* err,
     size_t err_cap);
 
+/* cp_proof_build where bt = NULL means a B^T whose every byte is bt_fill (constant-64 signals:
+ * 64), proven without a host copy; its sub-roots are cached per job like the zero ones. */
+int cp_proof_build_fill(
+    const uint8_t* header,
+    size_t header_len,
+    const uint8_t* mining_config,
+    size_t config_len,
+    const int8_t* a,
+    const int8_t* bt,
+    int bt_fill,
+    int m,
+    int n,
+    int k,
+    int rank,
+    int t_rows,
+    int t_cols,
+    int tile_layout,
+    char* out_b64,
+    size_t out_cap,
+    char* err,
+    size_t err_cap);
+
 /* Proof inputs from device Merkle hashing instead of a host copy of the whole matrix.
  * The device keyed-hash folds every CP_WITNESS_BLOCK_CHUNKS chunks into one 32-byte sub-root. */
 #define CP_WITNESS_BLOCK_CHUNKS 256

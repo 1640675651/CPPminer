@@ -1220,6 +1220,12 @@ bool Case33GemmXor::fused_noisy_prepack_b_(const int8_t *b_signal,
     std::vector<uint32_t> pairs(static_cast<size_t>(K_) * 2u);
     pearl_build_perm_pairs_b(b_noise_seed, K_, rank, pairs.data());
 
+    /* No signal buffer: every column's signal is the constant fill (none when it is zero). */
+    std::vector<int8_t> fill_col;
+    if (!b_signal && b_signal_fill_ != 0) {
+        fill_col.assign(static_cast<size_t>(K_), b_signal_fill_);
+    }
+
     const bool use_fast = offset_u8s8_(); /* compensation; RawU8S8 needs none */
     b_comp_ms_.clear();
     if (use_fast) {
@@ -1250,7 +1256,7 @@ bool Case33GemmXor::fused_noisy_prepack_b_(const int8_t *b_signal,
                 const int col = col0 + c;
                 const int8_t *sig =
                         b_signal ? b_signal + static_cast<size_t>(col) * static_cast<size_t>(K_)
-                                 : nullptr;
+                                 : fill_col.empty() ? nullptr : fill_col.data();
                 pearl_fuse_noise_row_b_buf(col, K_, rank, b_noise_seed, pairs.data(), sig,
                                            stripe.data() + static_cast<size_t>(c) * K_,
                                            el.data(), nr.data());

@@ -26,21 +26,21 @@ Sub-roots are the CVs of aligned 256-chunk (256 KiB) subtrees, hashed in paralle
 
 ---
 
-# CPU zero-B path
+# CPU path (constant-64 signals; zero-B with `CP_CPU_ZERO_B=1`)
 
-The default CPU worker caches **noisy B once per job** and rebuilds **noisy A each nonce**. Signal `B^T` stays zero and has no host buffer; only `h_Ap_global` is randomized per attempt.
+The CPU worker caches **noisy B once per job** and rebuilds **noisy A each nonce**. By default the signals are constant 64: `h_Ap_global` has m + 1 rows, 64 in the m scanned rows and one random entropy row m rewritten per attempt, and signal `B^T` is all 64 with no host buffer (the commitment, the fused B prep and the proof treat it as a constant). With `CP_CPU_ZERO_B=1`, signal `B^T` is zero (again no buffer) and one random row of the m is rewritten per attempt.
 
 ## Per-buffer sizes
 
 | Buffer | Bytes | Production |
 |--------|------:|-----------:|
-| Signal A (`h_Ap_global`) | m × k | 512 MiB |
-| Signal B^T | — | not allocated (zero; proof uses cached sub-roots) |
+| Signal A (`h_Ap_global`) | (m + 1) × k (m × k with zero-B) | 512 MiB |
+| Signal B^T | — | not allocated (constant 64 or zero; proof uses cached sub-roots) |
 | Noisy / scan A (`g_A_noisy`) | m × k | 512 MiB |
 | Noisy / scan B (`g_zero_b.B_noisy`) | n × k | 512 MiB |
 | Prepack A (`g_gemm.a_pre_`, separate mode only) | m × k | 512 MiB |
 | Prepack B (`g_gemm.b_pre_`, separate mode only) | n × k | 512 MiB |
-| B u8s8 compensation (`b_comp_ms_`) | 16 × n × 4 | 8 MiB |
+| B u8s8 compensation (`b_comp_ms_`, zero-B only) | 16 × n × 4 | 8 MiB |
 
 Prepack layout occupies the same number of bytes as row-major (`m×k` for A, `n×k` for B^T column-major storage).
 
@@ -106,16 +106,16 @@ No full-matrix temporary. Extra memory is OpenMP thread-local stripes plus a **~
 
 | When | What | Size (production) |
 |------|------|-------------------|
-| Job start | `pearl_b_noise_seed_from_bt` | negligible |
+| Job start | `pearl_b_noise_seed_from_const_bt` (zero-B: `pearl_b_noise_seed_from_bt`), constant B^T streamed | negligible |
 | Job start (non-fused) | `pearl_build_noisy_b` perm pairs | ~32 KiB heap |
 | Each nonce (non-fused A) | `pearl_build_noisy_a` perm pairs | ~32 KiB heap |
 | Fused prepack | perm pairs in `Case33GemmXor` | ~128 KiB |
 | Share found | proof: A sub-roots + leaf chunks (A hashed in place, no copy) + base64 | < 1 MiB |
-| First share of a job | zero-B^T sub-roots (hash 512 MiB of zeros, streamed) | 64 KiB, cached for the job |
+| First share of a job | constant B^T sub-roots (hash 512 MiB of 64s or zeros, streamed) | 64 KiB, cached for the job |
 
 Peak host RAM therefore equals the steady-state figures above; a share does not add a matrix-sized allocation.
 
-`pearl_commitment_seeds` (full A+B keyed digest) is **not** run on the zero-B CPU fast path; A noise seed comes from `pearl_a_noise_seed_from_a`.
+`pearl_commitment_seeds` (full A+B keyed digest) is **not** run on the CPU path; the B noise seed is derived once per job from the constant B^T and the A noise seed from the incremental A commitment.
 
 ## CPU quick reference
 

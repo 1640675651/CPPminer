@@ -20,6 +20,9 @@ typedef struct CpShareJobCtx {
     uint32_t cert_version;
     const char *hdr_path;
     const char *proof_path;
+    /* Every byte of the signal B^T when the proof has no B^T buffer (0 = zero-B, 64 = CPU
+     * constant-64). */
+    int bt_fill;
 } CpShareJobCtx;
 
 typedef struct CpShareHit {

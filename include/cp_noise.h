@@ -116,6 +116,10 @@ void pearl_b_noise_seed_from_bt(const uint8_t job_key[32],
                                 const int8_t* Bt, int n, int k, int salted,
                                 uint8_t b_noise_seed[32]);
 
+/* Same for a signal B^T whose every byte is fill (constant-64 signals), without materializing it. */
+void pearl_b_noise_seed_from_const_bt(const uint8_t job_key[32], int8_t fill, int n, int k,
+                                      int salted, uint8_t b_noise_seed[32]);
+
 /* Second half of pearl_b_noise_seed_from_bt, from an already computed keyed digest of B^T
    (e.g. on the GPU). */
 void pearl_b_noise_seed_from_root(const uint8_t job_key[32], const uint8_t hash_b[32], int n,

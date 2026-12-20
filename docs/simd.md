@@ -110,6 +110,12 @@ attempts, 24 threads, constant-64 raw vs zero-B u8s8: AVX-VNNI 1277 vs
 1242 GMAC/s (+2.9%), AVX2 667 vs 661 (+0.9%), SSSE3 423 vs 414 (+2.2%).
 Exact s8s8 on the same constant-64 data reaches 866 GMAC/s (AVX-VNNI).
 
+Normal CPU mining (`--backend cpu`) uses constant-64 signals and raw u8s8 by
+default as well (`CP_CPU_ZERO_B=1` restores zero-B with the offset path).
+Core i9-12900K, 16384 x 16384 attempts, 24 threads, scan rate constant-64 raw
+vs zero-B u8s8: AVX-VNNI 1709 vs 1671 GMAC/s (+2.3%), AVX2 861 vs 853 GMAC/s (+1.0%), SSSE3 470 vs 465 GMAC/s (+1.2%) (AVX-VNNI 5 runs each, AVX2 and SSSE3 3). Attempt prep measured
+lower too: prep 46 vs 116 ms per attempt (AVX-VNNI).
+
 ### DotProd byte arithmetic
 
 The DotProd path uses `vdotq_s32`. Each instruction consumes 16 signed bytes

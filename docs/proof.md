@@ -34,7 +34,7 @@ Each entry must be in `[-64, 63]` (same range zk-pow uses for random matrix gene
 | Backend | Signal A / B^T source | Proof on share |
 |---------|------------------------|----------------|
 | **CUDA** (default) | Zero signal `B^T`; GPU random A per attempt; B-side noise cached per job | D2H `d_A_sig` only; host `h_BpT_global` stays zeros |
-| **CPU** (default) | Zero signal `B^T`; A zeroed at launch, one random row written per attempt (`pearl_fill_random_a_row`, seeded from **CSPRNG**, not header/nonce) | No host B^T (`cp_proof_build(bt = NULL)`, zero-B sub-roots cached per job), sparse `h_Ap_global` |
+| **CPU** (default) | Constant-64 signals: A is 64 in the m scanned rows plus one random entropy row m rewritten per attempt (`pearl_fill_random_a_row`, seeded from **CSPRNG**, not header/nonce), so the committed A has m + 1 rows; `B^T` is all 64. `CP_CPU_ZERO_B=1`: zero `B^T`, A zeroed at launch, one random row of the m written per attempt | No host B^T (`cp_proof_build_fill(bt = NULL, bt_fill = 64 or 0)`, constant sub-roots cached per job), `h_Ap_global` |
 | **OpenCL** (default) | Same zero-B strategy; A seed from **CSPRNG** (`cp_random_bytes`) into GPU `ocl_gen_random_matrix` | `cp_proof_build_witness`: D2H A sub-roots + tile blocks of `d_A_sig_`; B^T from zero sub-roots cached per job; no host A/B matrices |
 
 The zk-pow reference miner (`third_party/zk-pow/src/ffi/mine.rs`) also uses independent random A/B per attempt. `pearl_generate_ab()` is a **CPPminer CPU convenience**, not a protocol rule.
@@ -223,7 +223,7 @@ Proofs commit the actual signal strips via Merkle (`cp_proof_build` takes `a` an
 
 1. **A-side noisy range unchanged.** Zero-B only tightens the **B** operand; **A** remains wide int8 after noise. Jackpot correctness still requires zk-pow’s int32 MAC `(s_a + n_a) * (s_b + n_b)`; FastU8S8 on CPU is only an approximation unless verified exactly.
 2. **Search space.** Fixing B = 0 changes which `(A, B)` pairs are explored; that is a mining strategy, not a protocol violation.
-3. **CPU/OpenCL/CUDA default uses zero-B.** Signal `B^T = 0`; only A is randomized per attempt (CUDA/OpenCL: GPU RNG; CPU: sparse CSPRNG pokes).
+3. **CUDA defaults to zero-B; CPU and OpenCL default to constant-64 signals** (`CP_CPU_ZERO_B=1` / `CP_OCL_CONST64=0` restore zero-B). With zero-B, signal `B^T = 0` and only A is randomized per attempt (CUDA/OpenCL: GPU RNG; CPU: sparse CSPRNG pokes); with constant-64, A and `B^T` are 64 and the per-attempt entropy is one committed A row the GEMM never scans.
 
 ### Compact dependency summary
 
