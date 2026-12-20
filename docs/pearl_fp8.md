@@ -5,10 +5,12 @@
 | Backend | Engine | Default K |
 |---------|--------|-----------|
 | `cuda` | Native E4M3 on GeForce RTX 50 (SM120); exact INT8 tensor-core emulation on RTX 20/30 (`--fp8-integer` forces it) | 4096 native, 1024 emulated |
-| `opencl` | Intel Arc: XMX exact fixed-scale GEMM with certificates. Intel GPUs without XMX (UHD / Iris Xe): the same GEMM with dp4a. Other OpenCL GPUs: the exact scalar kernel | 1024 |
+| `opencl` | Intel Arc: XMX exact fixed-scale GEMM with certificates. Intel GPUs without XMX (UHD / Iris Xe): the same GEMM with dp4a. AMD GPUs: the same GEMM with int8 dot products (`sdot4` on GFX9 / RDNA2, `sudot4` on RDNA3/4). Other OpenCL GPUs: the exact scalar kernel | 1024 |
 | `cpu` | Exact FP8 emulation with AVX-VNNI / AVX2 | 1024 |
 
 On OpenCL the fixed-scale GEMM keeps all M x N FP32 cells of an attempt in one buffer; when that exceeds the device's allocation limit it runs in row bands of up to 4 GiB. `[fp8-ocl] M x N: ...` names the path a shape actually runs. `CP_FP8_NO_XMX=1` runs the dp4a form on an Arc card, `CP_FP8_NO_DP4A=1` the scalar kernel.
+
+The AMD form is portable OpenCL (no vendor subgroup extensions); it prints `[fp8-ocl] fixq dot4 form: ...` with the dot instruction the driver accepted. An RX 6700 XT runs it at 2.3 TMAC/s per attempt at 2048 x 131072 (the scalar kernel: 0.05). `CP_FP8_PORTABLE=1` forces this form on any GPU, `CP_FP8_PORT_DOT=0..3` pins the dot spelling (0 scalar multiply-adds, 1 `sudot4`, 2 `sdot4`, 3 `cl_khr_integer_dot_product`), `CP_FP8_NO_PORTABLE=1` falls back to the scalar kernel, and `CP_FQ_SLICE=<columns>` sets the columns per GEMM launch (default 2048 for this form, 4096 for the Intel forms).
 
 While mining, the worker logs the hashrate as described in [hashrate_calculation.md](hashrate_calculation.md#pearl-fp8---algo-pearl_fp8). Set `CP_FP8_TIMING=1` for per-attempt timings.
 

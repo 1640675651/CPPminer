@@ -135,6 +135,7 @@ Each macro block defaults to 128×128 (`--ocl-macro 64x64` for the smaller size)
 - Default: `1024` (one full macro-row at production `m=n=131072` with 128×128 macros)
 - Max: `1048576` (full matrix: `1024×1024` macros at 128×128; more macros when using 64×64)
 - `--row-period-batch` is ignored on OpenCL
+- Larger batches cut the gap between launches. On a Radeon RX 6700 XT, `--batch-size 16384 --ocl-double-buff on` gave 20.3 TH/s against 16.4 TH/s at defaults (the default rate also varied with CPU load). Each launch then lasts about 54 ms instead of 3.7 ms, so the miner checks for new work and cancels less often. Measured on one card only; not the default.
 
 See [CUDA options](#cuda-options) for CUDA launch batch sizes and units.
 

@@ -32,6 +32,36 @@
 // an exact integer carry (from a float) that is out of the fast range, except
 // INT_MIN which means "off-grid, value (units 2^-7) spilled to out[cell]".
 
+#ifdef FQ_PORTABLE
+// Portable dot4 form (AMD and other GPUs without Intel subgroups): -DFQ_PORTABLE
+// -DFQ_DP4A -DFQ_SIGNED_LIMBS -DFQ_DOT=<n>. Same packed layout and certificates;
+// lane = column within the 16-column block, plain loads instead of block reads and
+// shuffles, any work-group shape with a multiple of 16 in x. Signed limbs (fq_pack):
+// x = 256 H + L with H and L both int8, so all four plane products are s8 x s8.
+// FQ_DOT: 1 __builtin_amdgcn_sudot4 (RDNA3/4), 2 __builtin_amdgcn_sdot4 (GFX9,
+// RDNA2), 3 cl_khr_integer_dot_product (CL3.0), 0 scalar multiply-adds.
+#ifndef FQ_SIGNED_LIMBS
+#error FQ_PORTABLE needs FQ_SIGNED_LIMBS
+#endif
+#ifndef FQ_DOT
+#define FQ_DOT 0
+#endif
+#if FQ_DOT == 3
+#pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
+#endif
+static inline int fq_sdot(uint a, uint b, int acc) {
+#if FQ_DOT == 1
+    return __builtin_amdgcn_sudot4(true, (int)a, true, (int)b, acc, false);
+#elif FQ_DOT == 2
+    return __builtin_amdgcn_sdot4((int)a, (int)b, acc, false);
+#elif FQ_DOT == 3
+    return dot_acc_sat(as_char4(a), as_char4(b), acc);
+#else
+    const char4 x = as_char4(a), y = as_char4(b);
+    return acc + (int)x.s0 * y.s0 + (int)x.s1 * y.s1 + (int)x.s2 * y.s2 + (int)x.s3 * y.s3;
+#endif
+}
+#else
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifdef FQ_DP4A
@@ -44,6 +74,7 @@
 #endif
 #pragma OPENCL EXTENSION cl_khr_subgroup_ballot : enable
 #pragma OPENCL EXTENSION cl_intel_subgroup_buffer_prefetch : enable
+#endif
 
 #define SPILL ((int)0x80000000)
 #define FQ_R32FN fq_rep32u
@@ -173,7 +204,9 @@ FQ_NOINL int fq_rep32u(float cf,
 #define FQ_NPL 2
 #define FQ_GLD g
 // Global size: (N/16/TN * 16, M/8/TM). One subgroup = TM x TN tiles of 8x16.
+#ifndef FQ_PORTABLE
 __attribute__((intel_reqd_sub_group_size(16)))
+#endif
 __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                    __global const uint *am, __global const uint *bm,
                    __global const uint *asm2, __global const uint *bsm2,
@@ -181,9 +214,19 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                    __global const uint *pra, __global const uint *pcb,
                    __global const int2 *table, __global const int *cuts,
                    __global const uint *certw_a, __global const uint *certw_b) {
+#ifdef FQ_PORTABLE
+    const uint lane = (uint)get_global_id(0) & 15u;
+#else
     const uint lane = get_sub_group_local_id();
+#endif
     const uint cb0 = (uint)(get_global_id(0) / 16) * TN;
+#ifdef FQ_PORTABLE
+    // Launched with local Y = 1: a work-group-uniform row block, so the compiler keeps
+    // the A rows in scalar registers (AMD: s_load, one SGPR operand per dot).
+    const uint rb0 = (uint)(get_group_id(1) + get_global_offset(1)) * TM;
+#else
     const uint rb0 = (uint)get_global_id(1) * TM;
+#endif
     const uint G = K / 32;
     // One-word operand certificate: bit g set => every product of group g in this
     // subgroup tile passes the mask/flag test; only the strict carry range check remains.
@@ -222,8 +265,16 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
         #pragma unroll
         for (int j = 0; j < TN; ++j) {
             __global const uint *p = (__global const uint *)(group_b + ((size_t)((cb0 + j) * G + FQ_GLD) * FQ_NPL) * 512);
+#ifdef FQ_PORTABLE
+            // Block-read layout: element e of lane l at p[e * 16 + l].
+            p += lane;
+            bh[j] = (int8)(p[0], p[16], p[32], p[48], p[64], p[80], p[96], p[112]);
+            p += 128;
+            bl[j] = (int8)(p[0], p[16], p[32], p[48], p[64], p[80], p[96], p[112]);
+#else
             bh[j] = as_int8(intel_sub_group_block_read8(p));
             bl[j] = as_int8(intel_sub_group_block_read8(p + 128));
+#endif
         }
 #if defined(FQ_CW) && FQ_CW > 1
         if ((g & 31u) == 0u)
@@ -244,6 +295,16 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                     // constant-lane broadcasts feed the dot products.
                     __global const uint *pa = (__global const uint *)(group_a + ((size_t)((rb0 + i) * G + FQ_GLD) * FQ_NPL) * 256);
                     const uint8 ub = as_uint8(bh[j]), vb = as_uint8(bl[j]);
+#ifdef FQ_PORTABLE
+                    // Uniform A rows: word k of row r at pa[r * 8 + k] (low plane at +64).
+#define FQ_D4(r, k, c) { const uint hw = pa[(r) * 8 + (k)], lw = pa[64 + (r) * 8 + (k)]; \
+                         hh = fq_sdot(hw, ub.c, hh); hl = fq_sdot(hw, vb.c, hl); \
+                         lh = fq_sdot(lw, ub.c, lh); l2 = fq_sdot(lw, vb.c, l2); }
+#define FQ_ROW(r, xo, lo) { int hh = 0, hl = 0, lh = 0, l2 = 0; \
+                            FQ_D4(r, 0, s0) FQ_D4(r, 1, s1) FQ_D4(r, 2, s2) FQ_D4(r, 3, s3) \
+                            FQ_D4(r, 4, s4) FQ_D4(r, 5, s5) FQ_D4(r, 6, s6) FQ_D4(r, 7, s7) \
+                            xo = (hh << 8) + hl + lh; lo = l2; }
+#else
                     const uint4 ha = intel_sub_group_block_read4(pa), la = intel_sub_group_block_read4(pa + 64);
 #define FQ_AW(v, r, k) sub_group_broadcast(((r) >> 1) == 0 ? (v).s0 : ((r) >> 1) == 1 ? (v).s1 : ((r) >> 1) == 2 ? (v).s2 : (v).s3, ((r) & 1) * 8 + (k))
 #define FQ_D4(r, k, c) { const uint hw = FQ_AW(ha, r, k), lw = FQ_AW(la, r, k); \
@@ -253,14 +314,30 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                             FQ_D4(r, 0, s0) FQ_D4(r, 1, s1) FQ_D4(r, 2, s2) FQ_D4(r, 3, s3) \
                             FQ_D4(r, 4, s4) FQ_D4(r, 5, s5) FQ_D4(r, 6, s6) FQ_D4(r, 7, s7) \
                             xo = (hh << 8) + hl + lh; lo = (int)l2; }
+#endif
+#ifdef FQ_PORTABLE
+                    // Limit the live A operands to 4 rows (64 packed words) at once.
+                    x = ll = (int8)0;
+                    #pragma unroll 1
+                    for (int rr = 0; rr < 8; rr += 4) {
+                        int p0, p1, p2, p3, q0, q1, q2, q3;
+                        FQ_ROW(rr + 0, p0, q0)
+                        FQ_ROW(rr + 1, p1, q1)
+                        FQ_ROW(rr + 2, p2, q2)
+                        FQ_ROW(rr + 3, p3, q3)
+                        x = (int8)(x.s4567, p0, p1, p2, p3);
+                        ll = (int8)(ll.s4567, q0, q1, q2, q3);
+                    }
+#else
                     int x0, x1, x2, x3, x4, x5, x6, x7, l0, l1, l2_, l3, l4, l5, l6, l7;
                     FQ_ROW(0, x0, l0) FQ_ROW(1, x1, l1) FQ_ROW(2, x2, l2_) FQ_ROW(3, x3, l3)
                     FQ_ROW(4, x4, l4) FQ_ROW(5, x5, l5) FQ_ROW(6, x6, l6) FQ_ROW(7, x7, l7)
-#undef FQ_ROW
-#undef FQ_D4
 #undef FQ_AW
                     x = (int8)(x0, x1, x2, x3, x4, x5, x6, x7);
                     ll = (int8)(l0, l1, l2_, l3, l4, l5, l6, l7);
+#endif
+#undef FQ_ROW
+#undef FQ_D4
                 }
 #else
                 x = intel_sub_group_i8_i8_matrix_mad_k32(ah[i], bh[j], (int8)0) << 8;
@@ -271,9 +348,25 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                 const int8 so =
                     s[i][j];
                 const int8 tot = as_int8((as_uint8(x) << (14 - FQ_Q)) + as_uint8(ll >> (FQ_Q - 6)) + as_uint8(so));
+#ifdef FQ_PORTABLE
+                // Truncating to float and back keeps the leading 24 magnitude bits.
+                // The OR caps clz at 8. Unsigned sign restoration covers INT_MIN.
+                const uint8 mag24 = abs(tot);
+                const uint8 drop = 8u - clz(mag24 | 0x00ffffffu);
+                const uint8 kept = mag24 & ((uint8)0xffffffffu << drop);
+                const uint8 sign24 = as_uint8(tot >> 31);
+                int8 sn = as_int8((kept ^ sign24) - sign24);
+#else
                 int8 sn = convert_int8(convert_float8_rtz(tot));
+#endif
                 uint8 bad0 = abs(so) >> FQ_RANGE;   // strict carry check stays on every group
                 if (!certg) {
+#ifdef FQ_PORTABLE
+                    __global const uint *pm = am + ((size_t)(rb0 + i) * G + g) * 16;
+                    __global const uint *pb = bm + ((size_t)(cb0 + j) * G + g) * 32 + lane;
+                    const uint8 ma = vload8(0, pm), fa_ = vload8(1, pm);
+                    const uint2 bv = (uint2)(pb[0], pb[16]);
+#else
                     const uint av = intel_sub_group_block_read(am + ((size_t)(rb0 + i) * G + g) * 16);
                     const uint2 bv = intel_sub_group_block_read2(bm + ((size_t)(cb0 + j) * G + g) * 32);
                     const uint8 ma = (uint8)(intel_sub_group_shuffle(av, 0u), intel_sub_group_shuffle(av, 1u),
@@ -285,6 +378,7 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                                              intel_sub_group_shuffle(av, 10u), intel_sub_group_shuffle(av, 11u),
                                              intel_sub_group_shuffle(av, 12u), intel_sub_group_shuffle(av, 13u),
                                              intel_sub_group_shuffle(av, 14u), intel_sub_group_shuffle(av, 15u));
+#endif
                     bad0 |= (ma & (uint8)bv.s0) | (fa_ & (uint8)1u) | (uint8)(bv.s1 & 1u);
                 }
                 const uint8 bad = bad0;
@@ -303,9 +397,15 @@ __kernel void fixq(__global const uchar *ap, __global const uchar *bp,
                         {
                             float spv = 0.0f;
                             const float cf = fq_read_state(sv);
+#ifdef FQ_SIGNED_LIMBS
+                            // Signed low limbs: the same 256 X + ll, with ll moved into [0, 255].
+                            const int xr = SEL8(x, r) + (SEL8(ll, r) >> 8), lr = SEL8(ll, r) & 255;
+#else
+                            const int xr = SEL8(x, r), lr = SEL8(ll, r);
+#endif
                             ns = FQ_R32FN(cf,
                                            table, cuts,
-                                           SEL8(x, r), SEL8(ll, r),
+                                           xr, lr,
                                            asm2 + ((size_t)row * G + g) * 16,
                                            bsm2 + ((size_t)col * G + g) * 16,
                                            (__global const uchar *)(asm2 + ((size_t)row * G + g) * 16 + 8),

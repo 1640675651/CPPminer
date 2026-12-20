@@ -86,6 +86,10 @@ struct DeviceState {
     // dp4a form on Intel GPUs without XMX (fq_dp4a), 0 when neither runs.
     int fq_sg = 0;
     bool fq_dp4a = false;
+    // Portable dot4 form of fixq (AMD; any GPU with CP_FP8_PORTABLE=1): fq_port set,
+    // fq_dot = the dot spelling that built (FQ_DOT in cp_fp8_fixq.cl, -1 before the build).
+    bool fq_port = false, fq_amd = false, fq_khr = false;
+    int fq_dot = -1;
     cl_kernel scan = nullptr, cells = nullptr, xprep = nullptr, xscan = nullptr;
     cl_kernel xscan_wide = nullptr;  // kXmxWideRows rows per work-group
     cl_kernel v4lines = nullptr, v4operand = nullptr;  // zero-signal V4 preparation
@@ -190,10 +194,23 @@ DeviceState* device_state(int device, uint32_t h, uint32_t w, char* error, size_
             st->fq_dp4a = !st->sg && sg16 && !std::getenv("CP_FP8_NO_DP4A") &&
                           ext.find("cl_intel_subgroups") != std::string::npos &&
                           ext.find("cl_khr_integer_dot_product") != std::string::npos;
-            st->fq_sg = st->sg ? st->sg : st->fq_dp4a ? 16 : 0;
+            // Portable dot4 fixq: AMD GPUs (sdot4 / sudot4 builtins), or forced on any
+            // device with CP_FP8_PORTABLE=1 (testing); CP_FP8_NO_PORTABLE disables it.
+            const std::string& vendor = st->ctx.vendor_name;
+            st->fq_amd = vendor.find("AMD") != std::string::npos || vendor.find("Advanced Micro Devices") != std::string::npos;
+            st->fq_khr = ext.find("cl_khr_integer_dot_product") != std::string::npos;
+            const char* port = std::getenv("CP_FP8_PORTABLE");
+            if(port && port[0] == '1'){
+                st->sg = 0;
+                st->fq_dp4a = false;
+            }
+            st->fq_port = !st->sg && !st->fq_dp4a && !std::getenv("CP_FP8_NO_PORTABLE") &&
+                          (st->fq_amd || (port && port[0] == '1'));
+            st->fq_sg = st->sg ? st->sg : (st->fq_dp4a || st->fq_port) ? 16 : 0;
         }
         std::fprintf(stderr, "[fp8-ocl] device %d: %s, %s\n", device, st->ctx.device_name.c_str(),
-                     st->sg ? (st->sg == 16 ? "XMX SIMD16" : "XMX SIMD8") : st->fq_dp4a ? "no XMX, dp4a" : "no XMX");
+                     st->sg ? (st->sg == 16 ? "XMX SIMD16" : "XMX SIMD8") : st->fq_dp4a ? "no XMX, dp4a"
+                     : st->fq_port ? "no XMX, portable dot4" : "no XMX");
         slot = std::move(st);
     }
     DeviceState* st = slot.get();
@@ -380,26 +397,57 @@ int fq_program(DeviceState* st, uint32_t k, char* error, size_t error_size)
         return fail(error, error_size, CP_FP8_CUDA_ERROR, "cannot read %s / cp_fp8_fqpack.cl from %s", gemm_file, dir.c_str());
     const char* text = src.c_str();
     cl_int err = CL_SUCCESS;
-    st->fq_prog = clCreateProgramWithSource(st->ctx.context, 1, &text, nullptr, &err);
-    if(err != CL_SUCCESS)
-        return fail(error, error_size, CP_FP8_CUDA_ERROR, "fixq program: %s", OpenClContext::error_string(err).c_str());
     // Packed-column stores (default; CP_FQ_PCOL=0 stores canonical columns):
     // on the B580 at 2048 x 131072 the scattered canonical stores cost the GEMM
     // ~2.7 ms per attempt, the gathered hash reads ~0.3 ms.
     const char* pc = std::getenv("CP_FQ_PCOL");
     const bool pcol = st->hash_cells_pc && !(pc && pc[0] == '0');
-    const std::string opts = std::string(st->fq_dp4a ? "-cl-std=CL3.0 -DFQ_DP4A" : "-cl-std=CL2.0") +
-                             " -DFQ_CW=" + std::to_string(cw) + (pcol ? " -DFQ_PCOL" : "");
-    err = clBuildProgram(st->fq_prog, 1, &st->ctx.device, opts.c_str(), nullptr, nullptr);
-    if(err != CL_SUCCESS){
+    const std::string common = " -DFQ_CW=" + std::to_string(cw) + (pcol ? " -DFQ_PCOL" : "");
+    // Build attempts: one for the Intel forms; the portable form tries its dot
+    // spellings best first (AMD: sudot4 on RDNA3/4, sdot4 on GFX9/RDNA2; KHR when
+    // advertised; scalar last). A spelling the compiler rejects falls through.
+    // CP_FP8_PORT_DOT=<0..3> pins one.
+    std::vector<std::pair<int, std::string>> tries;
+    if(st->fq_port){
+        std::vector<int> dots;
+        if(const char* e = std::getenv("CP_FP8_PORT_DOT")) dots.push_back(std::atoi(e));
+        else {
+            if(st->fq_amd){ dots.push_back(1); dots.push_back(2); }
+            if(st->fq_khr) dots.push_back(3);
+            dots.push_back(0);
+        }
+        for(int d : dots)
+            tries.emplace_back(d, std::string(d == 3 ? "-cl-std=CL3.0" : "-cl-std=CL2.0") +
+                                      " -DFQ_PORTABLE -DFQ_DP4A -DFQ_SIGNED_LIMBS -DFQ_DOT=" + std::to_string(d) + common);
+    } else {
+        tries.emplace_back(-1, std::string(st->fq_dp4a ? "-cl-std=CL3.0 -DFQ_DP4A" : "-cl-std=CL2.0") + common);
+    }
+    std::string log;
+    for(const auto& t : tries){
+        st->fq_prog = clCreateProgramWithSource(st->ctx.context, 1, &text, nullptr, &err);
+        if(err != CL_SUCCESS)
+            return fail(error, error_size, CP_FP8_CUDA_ERROR, "fixq program: %s", OpenClContext::error_string(err).c_str());
+        err = clBuildProgram(st->fq_prog, 1, &st->ctx.device, t.second.c_str(), nullptr, nullptr);
+        if(err == CL_SUCCESS){
+            st->fq_dot = t.first;
+            break;
+        }
         size_t len = 0;
         clGetProgramBuildInfo(st->fq_prog, st->ctx.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len);
-        std::string log(len, ' ');
+        log.assign(len, ' ');
         if(len) clGetProgramBuildInfo(st->fq_prog, st->ctx.device, CL_PROGRAM_BUILD_LOG, len, &log[0], nullptr);
-        std::fprintf(stderr, "[fp8-ocl] fixq build failed:\n%s\n", log.c_str());
+        if(std::getenv("CP_FP8_TIMING") || &t == &tries.back())
+            std::fprintf(stderr, "[fp8-ocl] fixq build failed (%s):\n%s\n", t.second.c_str(), log.c_str());
         clReleaseProgram(st->fq_prog);
         st->fq_prog = nullptr;
+    }
+    if(!st->fq_prog)
         return fail(error, error_size, CP_FP8_CUDA_ERROR, "fixq kernel build failed on %s", st->ctx.device_name.c_str());
+    if(st->fq_port){
+        static const char* const kDot[] = {"scalar multiply-adds", "__builtin_amdgcn_sudot4", "__builtin_amdgcn_sdot4",
+                                           "cl_khr_integer_dot_product"};
+        std::printf("[fp8-ocl] fixq dot4 form: %s\n", st->fq_dot >= 0 && st->fq_dot <= 3 ? kDot[st->fq_dot] : "?");
+        std::fflush(stdout);
     }
     st->fq_gemm = clCreateKernel(st->fq_prog, st->fq_sg == 16 ? "fixq" : "fixq_sg8", &err);
     st->fq_sig = clCreateKernel(st->fq_prog, "fq_signature", &err);
@@ -663,14 +711,18 @@ int fq_compute(DeviceState* st, cl_mem a_mem, cl_mem bt_mem, uint32_t m, uint32_
     }
     // One subgroup per 16 x 16 cell tile; four row tiles per work-group when they
     // divide m. Column slices of CP_FQ_SLICE (default 4096) keep B's planes in L2.
-    size_t slice = 4096;
+    // Portable form: 2048-column slices (RX 6700 XT at 2048 x 131072: 2.31 TMAC/s per
+    // attempt; 4096 -1%, one launch over all columns -25%) and 64 x 1 work-groups, so
+    // the A rows of a work-group are uniform.
+    size_t slice = st->fq_port ? 2048 : 4096;
     if(const char* e = std::getenv("CP_FQ_SLICE")) slice = size_t(std::strtoull(e, nullptr, 0));
     if(!slice || slice > n || slice % 16) slice = n;
     for(size_t c0 = 0; c0 < n; c0 += slice){
         const uint32_t t = fq_tile(st);
-        size_t lx = 16, ly = (rows / t) % 4 == 0 ? 4 : 1;
+        const size_t cols = std::min<size_t>(slice, n - c0);
+        size_t lx = st->fq_port && cols % 64 == 0 ? 64 : 16, ly = !st->fq_port && (rows / t) % 4 == 0 ? 4 : 1;
         if(const char* e = std::getenv("CP_FQ_LX")) lx = size_t(std::strtoull(e, nullptr, 0));
-        if(const char* e = std::getenv("CP_FQ_LY")) ly = size_t(std::strtoull(e, nullptr, 0));
+        if(const char* e = std::getenv("CP_FQ_LY")) ly = st->fq_port ? 1 : size_t(std::strtoull(e, nullptr, 0));
         // A band's packed rows are the contiguous row tiles [row0 / t, (row0 + rows) / t).
         const size_t offset[2] = {c0, row0 / t}, global[2] = {std::min<size_t>(slice, n - c0), rows / t},
                      local[2] = {lx, ly};
@@ -733,7 +785,7 @@ int scan_impl(int device, const uint8_t* a, const uint8_t* bt,
     const bool fq_ok = fq_eligible(st, m, n, k) && !std::getenv("CP_FP8_NO_FIXQ");
     if(g_variant == 2 && !fq_ok)
         return fail(error, error_size, CP_FP8_CUDA_UNSUPPORTED,
-                    "fixq FP8 path needs Xe2 SIMD16 DPAS, m %% 16 == 0, n %% 16 == 0, k %% 1024 == 0 and an m x n cell buffer");
+                    "fixq FP8 path needs Xe2 SIMD16 DPAS or a dot4 form, m %% 16 == 0, n %% 16 == 0, k %% 1024 == 0 and an m x n cell buffer");
     const bool use_fq = g_variant == 2 || (g_variant < 0 && fq_ok);
     const bool use_xmx = !use_fq && (g_variant == 1 || (g_variant < 0 && xmx_ok));
     if(cells_out && !use_xmx && !use_fq)
@@ -764,7 +816,8 @@ int scan_impl(int device, const uint8_t* a, const uint8_t* bt,
         // Row bands when one m x n cell buffer does not fit (fq_band_rows): compute
         // each band of the requested tiles' rows, then hash its tiles.
         const uint32_t band = st->fq_band = fq_band_rows(st, m, n);
-        const std::string engine = st->fq_dp4a ? "fixed-scale dp4a GEMM" : "fixed-scale XMX GEMM";
+        const std::string engine = st->fq_port ? std::string("fixed-scale portable dot4 GEMM") :
+                                   st->fq_dp4a ? "fixed-scale dp4a GEMM" : "fixed-scale XMX GEMM";
         fq_log_path(st, m, n, band < m
             ? engine + " in " + std::to_string((m + band - 1) / band) + " row bands of " +
                   std::to_string(band) + " rows" +
@@ -1171,6 +1224,9 @@ extern "C" const char* cp_fp8_ocl_engine(int device)
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device);
     if(it == g_devices.end() || !it->second) return "OpenCL exact FP8 emulation";
+    if(g_variant != 0 && g_variant != 1 && it->second->fq_port && it->second->hash_cells && !std::getenv("CP_FP8_NO_FIXQ"))
+        return it->second->fq_amd ? "AMD dot4 fixed-scale exact GEMM with certificates (OpenCL)"
+                                  : "Portable dot4 fixed-scale exact GEMM with certificates (OpenCL)";
     if(g_variant != 0 && g_variant != 1 && it->second->fq_dp4a && it->second->hash_cells && !std::getenv("CP_FP8_NO_FIXQ"))
         return "Intel dp4a fixed-scale exact GEMM with certificates (OpenCL, no XMX)";
     if(g_variant == 0 || !it->second->sg) return "OpenCL exact FP8 scalar replay (no XMX)";

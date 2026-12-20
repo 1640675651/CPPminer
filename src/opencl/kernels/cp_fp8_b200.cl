@@ -86,7 +86,7 @@ typedef struct {
 } f8_hit;
 
 // Cell values of one tile into local memory, then fold, hash and compare.
-inline void f8_finish_tile(__local uint *cells, __local uint *message,
+static inline void f8_finish_tile(__local uint *cells, __local uint *message,
                            __global const uchar *key, __global const uchar *target,
                            uint row, uint col, __global f8_hit *hits, uint capacity,
                            volatile __global uint *found) {

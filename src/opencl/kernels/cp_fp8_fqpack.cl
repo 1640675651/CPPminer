@@ -3,6 +3,15 @@
 // bytes, cert words in the miner orientation). Rows are packed in sorted
 // order: packed row r is source row perm[r].
 
+// Byte planes of x = V >> 3: x = 256 H + L with H int8 and L uint8; with
+// FQ_SIGNED_LIMBS (portable dot4 kernel, every plane product s8 x s8) the same low
+// byte read as int8 and H = (x + 128) >> 8 (|x| <= 30720, so |H| <= 120).
+#ifdef FQ_SIGNED_LIMBS
+#define FQ_HI(x) ((uchar)(((x) + 128) >> 8))
+#else
+#define FQ_HI(x) ((uchar)((x) >> 8))
+#endif
+
 // Signed E4M3 value in units of 2^-9.
 inline int fq_decode(uint u) {
     const int field = (int)((u >> 3) & 15u);
@@ -93,7 +102,7 @@ __kernel void fq_pack(__global const uchar *codes, __global const uint *perm, ui
         __global uchar *p = planes + ((size_t)rb * G + g) * 512u + r * 32u;
         for (uint k = 0; k < 32u; ++k) {
             const int x = fq_decode((raw[k >> 2] >> (8u * (k & 3u))) & 255u) >> 3;
-            p[k] = (uchar)(x >> 8);
+            p[k] = FQ_HI(x);
             p[256u + k] = (uchar)(x & 255);
         }
         __global uint *m = meta + ((size_t)rb * G + g) * 16u;
@@ -104,7 +113,7 @@ __kernel void fq_pack(__global const uchar *codes, __global const uint *perm, ui
         __global uchar *p = planes + ((size_t)cb * G + g) * 64u * sg + cl * 4u;
         for (uint k = 0; k < 32u; ++k) {
             const int x = fq_decode((raw[k >> 2] >> (8u * (k & 3u))) & 255u) >> 3;
-            p[(k >> 2) * 4u * sg + (k & 3u)] = (uchar)(x >> 8);
+            p[(k >> 2) * 4u * sg + (k & 3u)] = FQ_HI(x);
             p[32u * sg + (k >> 2) * 4u * sg + (k & 3u)] = (uchar)(x & 255);
         }
         __global uint *m = meta + ((size_t)cb * G + g) * 2u * sg;

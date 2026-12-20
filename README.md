@@ -127,6 +127,7 @@ Pearl hashrate at the default matrix size. Following pools' convention, one mult
 | Device | ISA | Hashrate | Power (W) | Note |
 |--------|-----|----------|-----------|------|
 | Radeon Pro 5500M | DP4A | 5.5 TH/s | 50 | --ocl-double-buff on |
+| Radeon RX 6700 XT | DP4A | 20.3 TH/s | 203 | --batch-size 16384 --ocl-double-buff on (16.4 TH/s at defaults); power is the GPU chip reading from AMD's driver |
 
 ### Intel GPU (`onednn`)
 
