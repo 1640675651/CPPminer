@@ -364,8 +364,8 @@ extern "C" void cp_opencl_configure_tile(int device_index, int platform_filter) 
     int tile_mr = 4;
     int tile_nr = 8;
     const char *source = "default 4x8";
-    const int macro_m = g_macro_m;
-    const int macro_n = g_macro_n;
+    int macro_m = g_macro_m;
+    int macro_n = g_macro_n;
 
     if (g_tile_mr > 0 && g_tile_nr > 0) {
         if (!case32::configure(g_tile_mr, g_tile_nr, macro_m, macro_n)) {
@@ -401,6 +401,19 @@ extern "C" void cp_opencl_configure_tile(int device_index, int platform_filter) 
                 tile_nr = 16;
                 tile_mr = PP_HASH_H;
                 source = "AMD GPU auto 8x16";
+            } else if (dev.integer_dot_product && g_issue_mode != 1 &&
+                       (g_dot_policy == static_cast<int>(Case32OclDotPolicy::Auto) ||
+                        g_dot_policy == static_cast<int>(Case32OclDotPolicy::PinKhr)) &&
+                       string_contains_ci(dev.device_name.c_str(), "adreno") &&
+                       string_contains_ci(dev.device_name.c_str(), "830")) {
+                /* The 4x4 register tile avoids measured spills on Adreno 830's KHR dot path. */
+                tile_mr = 4;
+                tile_nr = 4;
+                if (macro_m <= 0 && macro_n <= 0) {
+                    macro_m = 64;
+                    macro_n = 64;
+                }
+                source = "Adreno 830 KHR dot auto 4x4";
             }
         }
         if (!case32::configure(tile_mr, tile_nr, macro_m, macro_n)) {
