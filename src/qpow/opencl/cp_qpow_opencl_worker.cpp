@@ -45,12 +45,24 @@ int g_platform_filter = -1;
 u32 g_batch_req = 0;          /* 0 = automatic */
 u32 g_launch = 1u << 20;      /* nonces per launch */
 size_t g_local = 64;
-int g_mul = 0;
+int g_mul = 0;   /* kernel option QV_MUL, or k_mul_gfx10 */
 int g_red = 1;
 int g_npw = 1;   /* nonces per work-item (kernel option -DQV_NPW=N via CP_QPOW_OCL_OPTS) */
 std::string g_kernel_path;
 
 constexpr u32 k_max_candidates = 15;
+
+/* Variant mul=4: the kernel's gfx10 assembly blocks (-DQV_GFX10=1), which replace the product and
+ * its reduction together, so QV_MUL and QV_RED have no effect under it. */
+constexpr int k_mul_gfx10 = 4;
+
+/* RDNA1/2 only. Not gfx11: the blocks accumulate a v_mad_u64_u32 in place, and gfx11.0 cannot
+ * forward correctly when that instruction's destination overlaps a source (LLVM's
+ * FeatureMADIntraFwdBug). gfx12 has its own path (QV_GFX12). */
+bool is_gfx10()
+{
+    return g_ctx.device_name.compare(0, 5, "gfx10") == 0;
+}
 
 std::string directory_of_exe()
 {
@@ -133,7 +145,9 @@ bool build_variant(int mul, int red)
 {
     release_kernel();
     /* CP_QPOW_OCL_OPTS: extra kernel build options (variants without a rebuild) */
-    std::string opts = "-DQV_MUL=" + std::to_string(mul) + " -DQV_RED=" + std::to_string(red);
+    std::string opts = mul == k_mul_gfx10
+        ? std::string("-DQV_GFX10=1")
+        : "-DQV_MUL=" + std::to_string(mul) + " -DQV_RED=" + std::to_string(red);
     /* gfx12 inline assembly (QV_RED=3) is only valid on RDNA4. There two nonces per work-item
      * also pay off (R9700: 204.8 -> 211.3 MH/s with the kernel's gfx12 defaults). */
     const bool gfx12 = g_ctx.device_name.compare(0, 5, "gfx12") == 0;
@@ -315,11 +329,17 @@ extern "C" int cp_qpow_opencl_worker_init(int* devices, int ndev)
      * multiply-add chain) at work-group sizes 64 and 256, then the reduction for that product
      * (Intel: the signed form; AMD RDNA4: the inline-assembly form 3, which builds as form 1
      * elsewhere). CP_QPOW_OCL_MUL=1|2|3 and CP_QPOW_OCL_RED=1|2|3 force one.
+     * On AMD RDNA1/2, mul=4 (the gfx10 assembly blocks) is one more candidate, with no reduction
+     * form of its own; a forced reduction leaves it out, and CP_QPOW_OCL_MUL=4 forces it.
      * Every candidate must pass the self-test. */
     std::vector<int> muls = {3, 1};
+    int mul_forced = 0;
     if(const char* e = getenv("CP_QPOW_OCL_MUL")){
         const int m = atoi(e);
-        if(m >= 1 && m <= 3) muls = {m};
+        if((m >= 1 && m <= 3) || (m == k_mul_gfx10 && is_gfx10())){ mul_forced = m; muls = {m}; }
+        else if(m == k_mul_gfx10)
+            fprintf(stderr, "[qpow-ocl] CP_QPOW_OCL_MUL=4 needs an AMD RDNA1/2 GPU (gfx10*), not %s; ignored\n",
+                    g_ctx.device_name.c_str());
     }
     std::vector<int> reds = {2, 3};
     int red_forced = 0;
@@ -327,6 +347,7 @@ extern "C" int cp_qpow_opencl_worker_init(int* devices, int ndev)
         const int r = atoi(e);
         if(r >= 1 && r <= 3){ red_forced = r; reds.clear(); }
     }
+    if(is_gfx10() && !mul_forced && !red_forced) muls.insert(muls.begin(), k_mul_gfx10);
     const size_t locals[] = {64, 256};
     int best_mul = 0, best_red = red_forced ? red_forced : 1;
     size_t best_local = 64;
@@ -355,7 +376,7 @@ extern "C" int cp_qpow_opencl_worker_init(int* devices, int ndev)
         }
     };
     for(int m : muls) try_variant(m, best_red, locals, 2);
-    if(best_mul){
+    if(best_mul && best_mul != k_mul_gfx10){
         const size_t l = best_local;
         for(int r : reds) try_variant(best_mul, r, &l, 1);
     }
