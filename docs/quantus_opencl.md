@@ -50,10 +50,14 @@ Each `probe` line is one variant:
 | 2 | four 32x32 products with explicit carries | signed form with shift-derived borrows (exact) |
 | 3 | carry-free chain of 32x32+64 multiply-adds (one `mad_u64_u32` each on AMD GCN5+/RDNA) | form 1 in gfx12 inline assembly (AMD RDNA4); on other devices it builds as form 1 |
 
+On AMD RDNA1/2 (device names starting with `gfx10`) there is one more product form,
+`mul=4`: inline assembly for the product and its reduction together (`QV_GFX10`). It has
+no separate reduction form, so the `red` value in its log lines means nothing.
+
 The search runs in two steps:
 
-1. `mul` 3, then `mul` 1, each with `red=1`, at work-group sizes 64 and 256.
-2. `red` 2 and 3 for the best `mul`, at the best work-group size only.
+1. `mul` 4 (RDNA1/2 only), then 3, then 1, each with `red=1`, at work-group sizes 64 and 256.
+2. `red` 2 and 3 for the best `mul`, at the best work-group size only. Skipped when `mul=4` won.
 
 `mul=2` is never probed; only `CP_QPOW_OCL_MUL=2` selects it. A variant must pass the
 self-test before it is timed. One that fails to build or to match prints an error
@@ -111,8 +115,8 @@ hashed twice.
 
 | Variable | Effect |
 |---|---|
-| `CP_QPOW_OCL_MUL=1\|2\|3` | Probe only this product form in step 1 (both work-group sizes are still probed) |
-| `CP_QPOW_OCL_RED=1\|2\|3` | Use this reduction form in step 1 and skip step 2 |
+| `CP_QPOW_OCL_MUL=1\|2\|3\|4` | Probe only this product form in step 1 (both work-group sizes are still probed). 4 needs an RDNA1/2 GPU and is ignored elsewhere |
+| `CP_QPOW_OCL_RED=1\|2\|3` | Use this reduction form in step 1 and skip step 2. Leaves out `mul=4`, which has none, unless `CP_QPOW_OCL_MUL=4` asks for it |
 | `CP_QPOW_OCL_OPTS="..."` | Extra kernel build options, appended to every variant's build |
 
 Kernel build options for `CP_QPOW_OCL_OPTS` (defaults in brackets; the full list is in
@@ -123,7 +127,7 @@ the header of `qpow_mining.cl`):
 | `-DQV_OVF=0\|1` | Carry by compare, or by `__builtin_add_overflow` [1 where the compiler has it] |
 | `-DQV_WRED_FAST=0\|1` | Exact lazy-sum reduction, or skip its rare carry fold [1]. The fast form is wrong for about 2 hashes in a million; the host re-check filters those, so the only cost is the occasional missed share |
 | `-DQV_NPW=N` | Hash N consecutive nonces per work-item [1; 2 on gfx12]. The host launches 1/N of the work-items |
-| `-DQV_EXT22=0\|1` | Linear layers in lazy 96-bit sums, or in 22-bit limbs [1; 0 on gfx12] |
+| `-DQV_EXT22=0\|1` | Linear layers in lazy 96-bit sums, or in 22-bit limbs [1; 0 on gfx12 and with `mul=4`] |
 | `-DQV_GFMA_CHAIN=0\|1` | With `mul=3`, fold the lazy row sum into the multiply-add chain [1] |
 | `-DQV_SG=N` | Intel only: require sub-group size N |
 
@@ -155,3 +159,8 @@ Mining rates against a local test pool, CPPminer `dev` with PR #29 merged:
 
 The PR #29 author measured 211 MH/s on an AMD R9700 (RDNA4) with `red=3`, `QV_NPW=2`
 and `QV_EXT22=0`.
+
+On an AMD RX 6700 XT (RDNA2, `gfx1031`) limited to about 1.88 GHz and 62 W, the `mul=4`
+kernel mines at 113.7 MH/s, against 81.2 MH/s for `mul=3 red=1`, its best variant without
+it. About 1 hash per million comes out wrong (0.5 without it); the host re-check filters
+those. No other RDNA1/2 card has been measured.

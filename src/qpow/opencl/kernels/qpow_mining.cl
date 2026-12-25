@@ -27,6 +27,12 @@
  *   -DQV_NPW=N       hash N consecutive nonces per work-item in lockstep (default 1; the host
  *                    passes 2 on gfx12, reads N from CP_QPOW_OCL_OPTS and launches 1/N of the
  *                    work-items)
+ *   -DQV_GFX10       gfx10 (AMD RDNA1/2) inline-assembly multiply, square and multiply-add blocks
+ *                    (measured on an RX 6700 XT, gfx1031: 113.6 vs 81.2 MH/s). The blocks
+ *                    replace the product and its reduction, so QV_MUL, QV_RED and
+ *                    QV_GFMA_CHAIN no longer matter; QV_EXT22 then defaults to 0. Wave32 only.
+ *                    The host probes it as variant mul=4 on gfx10* devices. Not for gfx11: its
+ *                    v_mad_u64_u32 must not have a destination that overlaps a source
  *   -DQV_TEST        also build the field-op test kernel
  */
 
@@ -245,6 +251,63 @@ ulong red128(ulong lo, ulong hi)
 #endif
 }
 
+#if defined(QV_GFX10)
+/* gfx10 (RDNA1/2) blocks, scratch registers v90..v99, carries in vcc, s20, s21.
+ * Timing facts measured on an RX 6700 XT (gfx1031): v_mad_u64_u32 takes 4 lane-cycles and every
+ * other instruction here 1. The carry-out and the high word of a v_mad_u64_u32 reach a later
+ * instruction about 4 cycles late, unless that instruction is a v_mad_u64_u32 accumulating in
+ * place (dst == addend). A 64-bit addend whose high register was written by the previous
+ * instruction costs ~2.6 cycles. Add/sub carry chains have no such delay.
+ * Product, words x0..x3 of a*b:
+ *   K = a0*b1; K += a1*b0 (in place, carry cK)       weight 2^32, cK weight 2^96
+ *   P = a0*b0; H = a1*b1                             nothing waits for these two
+ *   x0 = P0; x1 = K0 + P1; x2 = H0 + K1 + c; x3 = H1 + c' + cK
+ * Reduction, V = (x0 - x2 - x3) + (x1 + x2) * 2^32 mod p, from add/sub chains only:
+ *   S = x2 + H1 + c' (carry c1); T = x1 - c1; Y0 = x0 - S - cK (borrow b); T -= b;
+ *   Y1 = T + x2 (carry k); result = {Y0 - k, Y1 + k}   (2^64 = 2^32 - 1 mod p)
+ * The three ignored borrows/carries (T below 0, Y0 below 0 after k) each need a zero word, about
+ * 2^-32 per multiplication: the same order as QV_WRED_FAST's misses; candidates are re-hashed
+ * on the host. */
+#define QV_CLOB "v90", "v91", "v92", "v93", "v94", "v95", "v96", "v97", "v98", "v99", "vcc", "s20", "s21"
+#define QV_RED3(o0, o1) \
+    "v_add_co_u32 v95, vcc_lo, v93, v91\n\t" \
+    "v_add_co_ci_u32_e32 v96, vcc_lo, v98, v94, vcc_lo\n\t" \
+    "v_add_co_ci_u32_e32 v91, vcc_lo, v96, v99, vcc_lo\n\t" \
+    "v_subrev_co_ci_u32_e32 v95, vcc_lo, 0, v95, vcc_lo\n\t" \
+    "v_sub_co_ci_u32_e64 v90, vcc_lo, v90, v91, s20\n\t" \
+    "v_subrev_co_ci_u32_e32 v95, vcc_lo, 0, v95, vcc_lo\n\t" \
+    "v_add_co_u32 v95, vcc_lo, v95, v96\n\t" \
+    "v_sub_co_ci_u32_e64 " o0 ", null, v90, 0, vcc_lo\n\t" \
+    "v_add_co_ci_u32_e64 " o1 ", null, v95, 0, vcc_lo"
+ulong gmul(ulong a, ulong b)
+{
+    uint r0, r1;
+    __asm__("v_mad_u64_u32 v[93:94], null, %2, %5, 0\n\t"
+            "v_mad_u64_u32 v[93:94], s20, %3, %4, v[93:94]\n\t"
+            "v_mad_u64_u32 v[90:91], null, %2, %4, 0\n\t"
+            "v_mad_u64_u32 v[98:99], null, %3, %5, 0\n\t"
+            QV_RED3("%0", "%1")
+            : "=v"(r0), "=v"(r1)
+            : "v"((uint)a), "v"((uint)(a >> 32)), "v"((uint)b), "v"((uint)(b >> 32))
+            : QV_CLOB);
+    return ((ulong)r1 << 32) | r0;
+}
+/* Square: one cross product, doubled by an add pair (2 cycles instead of a second multiply). */
+ulong gsqr(ulong a)
+{
+    uint r0, r1;
+    __asm__("v_mad_u64_u32 v[93:94], null, %2, %3, 0\n\t"
+            "v_mad_u64_u32 v[90:91], null, %2, %2, 0\n\t"
+            "v_add_co_u32_e64 v93, s20, v93, v93\n\t"
+            "v_add_co_ci_u32_e64 v94, s20, v94, v94, s20\n\t"
+            "v_mad_u64_u32 v[98:99], null, %3, %3, 0\n\t"
+            QV_RED3("%0", "%1")
+            : "=v"(r0), "=v"(r1)
+            : "v"((uint)a), "v"((uint)(a >> 32))
+            : QV_CLOB);
+    return ((ulong)r1 << 32) | r0;
+}
+#else
 ulong gmul(ulong a, ulong b) { ulong l, h; mul128(a, b, &l, &h); return red128(l, h); }
 /* QV_SQR_MUL=1: square through the four-product chain instead (R9700 with QV_RED=3: 1% slower). */
 #ifndef QV_SQR_MUL
@@ -255,6 +318,7 @@ ulong gsqr(ulong a) { return gmul(a, a); }
 #else
 ulong gsqr(ulong a) { ulong l, h; sqr128(a, &l, &h); return red128(l, h); }
 #endif
+#endif /* QV_GFX10 */
 
 /* Lazy sum for the linear layers: value = v + t * 2^64. */
 typedef struct { ulong v; uint t; } W;
@@ -298,7 +362,25 @@ ulong canon(ulong a) { return a >= 0xFFFFFFFF00000001UL ? a - 0xFFFFFFFF00000001
 #endif
 ulong gfma_w(ulong a, ulong b, W w)
 {
-#if QV_GFMA_CHAIN && QV_MUL == 3
+#if defined(QV_GFX10)
+    /* a*b + w with w = w0 + w1 * 2^32 + w.t * 2^64: w0 is P's addend and {w1, w.t} is K's first
+     * addend, so neither can overflow: P = a0*b0 + w0 < 2^64, and K = a0*b1 + w1 + w.t * 2^32
+     * < 2^64 while b1 <= 2^32 - w.t - 2 (the largest diagonal high word is 0xf3faac6f). The
+     * compiler builds the two pairs once for the lanes that share w. P sits between the two K
+     * multiplies, so the second one accumulates onto a finished result. */
+    uint r0, r1;
+    const ulong wp = (ulong)(uint)w.v;
+    const ulong wk = (w.v >> 32) | ((ulong)w.t << 32);
+    __asm__("v_mad_u64_u32 v[93:94], null, %2, %5, %7\n\t"
+            "v_mad_u64_u32 v[90:91], null, %2, %4, %6\n\t"
+            "v_mad_u64_u32 v[93:94], s20, %3, %4, v[93:94]\n\t"
+            "v_mad_u64_u32 v[98:99], null, %3, %5, 0\n\t"
+            QV_RED3("%0", "%1")
+            : "=v"(r0), "=v"(r1)
+            : "v"((uint)a), "v"((uint)(a >> 32)), "v"((uint)b), "v"((uint)(b >> 32)), "v"(wp), "v"(wk)
+            : QV_CLOB);
+    return ((ulong)r1 << 32) | r0;
+#elif QV_GFMA_CHAIN && QV_MUL == 3
     const uint a0 = (uint)a, a1 = (uint)(a >> 32), b0 = (uint)b, b1 = (uint)(b >> 32);
     const ulong p0 = (ulong)a0 * b0 + (uint)w.v;
     const ulong m = (ulong)a1 * b0 + ((p0 >> 32) + (w.v >> 32));
@@ -326,8 +408,8 @@ ulong sbox(ulong x)
 /* ------------------------------------------------------------------ permutation */
 
 #ifndef QV_EXT22
-#if defined(QV_GFX12)
-#define QV_EXT22 0 /* R9700 with QV_RED=3 and QV_NPW=2: 211.3 vs 210.0 MH/s */
+#if defined(QV_GFX12) || defined(QV_GFX10)
+#define QV_EXT22 0 /* R9700 with QV_RED=3 and QV_NPW=2: 211.3 vs 210.0 MH/s; RX 6700 XT with QV_GFX10: 113.6 vs 109.8 */
 #else
 #define QV_EXT22 1
 #endif
