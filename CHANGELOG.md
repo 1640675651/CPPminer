@@ -11,7 +11,7 @@
 - Pearl V4 FP8 on Intel GPUs without XMX (UHD / Iris Xe): the same exact GEMM with dp4a (UHD 770: 0.15 TMAC/s, 61x the scalar kernel).
 - Pearl V4 FP8 on the CPU (`--backend cpu`): exact AVX-VNNI FP8 emulation.
 - `proxy` backend for remote Pearl INT8 workers (`--backend proxy`, `--proxy-listen`): CPPminer keeps the pool and proves every hit, workers scan tile ranges over a small TCP protocol (docs/proxy-protocol.md). `--proxy-worker HOST[:PORT]` turns CPPminer into such a worker with the CPU engine; `workers/sg2002` is a worker for the Sophgo SG2002 NPU.
-- Quantus on AMD RDNA1/2 (`--backend opencl`): inline-assembly field arithmetic, probed at start-up as `mul=4`. RX 6700 XT at 1.88 GHz: 113.7 MH/s, up from 81.2.
+- Quantus on AMD RDNA1/2 (`--backend opencl`): inline-assembly field arithmetic, probed at start-up as `mul=4`. RX 6700 XT at 1.88 GHz: 129.1 MH/s, up from 81.2.
 - Pearl V4 FP8 logs the hashrate like INT8: in-attempt progress every 2 s for long attempts, attempt timing and the cumulative job rate (at most every 5 s).
 
 ## v1.1

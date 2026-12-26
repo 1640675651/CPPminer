@@ -52,7 +52,9 @@ Each `probe` line is one variant:
 
 On AMD RDNA1/2 (device names starting with `gfx10`) there is one more product form,
 `mul=4`: inline assembly for the product and its reduction together (`QV_GFX10`). It has
-no separate reduction form, so the `red` value in its log lines means nothing.
+no separate reduction form, so the `red` value in its log lines means nothing. The S-boxes
+and internal rounds of this path are generated assembly blocks that interleave two to four
+independent lanes; they use v48 to v115 and s20 to s41 (not s32 to s34) as scratch.
 
 The search runs in two steps:
 
@@ -161,6 +163,6 @@ The PR #29 author measured 211 MH/s on an AMD R9700 (RDNA4) with `red=3`, `QV_NP
 and `QV_EXT22=0`.
 
 On an AMD RX 6700 XT (RDNA2, `gfx1031`) limited to about 1.88 GHz and 62 W, the `mul=4`
-kernel mines at 113.7 MH/s, against 81.2 MH/s for `mul=3 red=1`, its best variant without
-it. About 1 hash per million comes out wrong (0.5 without it); the host re-check filters
+kernel mines at 129.1 MH/s, against 81.2 MH/s for `mul=3 red=1`, its best variant without
+it. About 0.6 hashes per million come out wrong (0.5 without it); the host re-check filters
 those. No other RDNA1/2 card has been measured.
