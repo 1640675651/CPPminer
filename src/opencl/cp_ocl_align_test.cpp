@@ -370,7 +370,9 @@ done:
     return rc;
 }
 
-extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
+/* const64: operands in [1, 127] (constant-64 mining) and the kernels built for them; otherwise the
+   full int8 range. */
+static int run_gemm_align_test(int device_index, bool const64) {
     /* At 128x128 the 8x8 macro grid crosses a swizzle super-tile boundary. */
     const int M = 1024;
     const int N = 1024;
@@ -385,8 +387,9 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
     cp_opencl_worker_get_gemm_options(&dot_policy, &issue_mode, &cpm_type, &use_lds,
                                       &platform_filter);
 
-    printf("[align-test] OpenCL GEMM milestone words vs CPU: M=%d N=%d K=%d hash tile %dx%d\n",
-           M, N, K, case32::hash_tile_mr(), case32::hash_tile_nr());
+    printf("[align-test] OpenCL GEMM milestone words vs CPU: M=%d N=%d K=%d hash tile %dx%d, %s\n",
+           M, N, K, case32::hash_tile_mr(), case32::hash_tile_nr(),
+           const64 ? "constant-64 operands [1, 127]" : "int8 operands");
     fflush(stdout);
 
     Case33GemmOcl gemm;
@@ -394,6 +397,8 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
     gemm.set_issue_mode(issue_mode);
     gemm.set_cpm_type(static_cast<Case32OclCpmType>(cpm_type));
     gemm.set_use_lds(use_lds);
+    gemm.set_const64(const64);
+    gemm.set_const64_host_operands(const64);
     if (!gemm.init_context(cp_ocl_resolve_kernel_path().c_str(), device_index, platform_filter,
                            false)) {
         fprintf(stderr, "[align-test] OpenCL GEMM init failed\n");
@@ -409,7 +414,8 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
-        return static_cast<int8_t>(static_cast<uint8_t>(s >> 32));
+        return const64 ? static_cast<int8_t>(1 + (s >> 32) % 127)
+                       : static_cast<int8_t>(static_cast<uint8_t>(s >> 32));
     };
     for (int8_t &v : a) {
         v = next();
@@ -417,10 +423,18 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
     for (int8_t &v : b) {
         v = next();
     }
-    /* Pin the int8 extremes into row 0 of A and column 0 of B (sign handling). */
+    /* Pin the extremes: alternating in row 0 of A and column 0 of B (sign handling), constant in
+       rows 1, 2 and columns 1, 2 (the largest running sums of either sign). */
+    const int8_t lo = const64 ? 1 : -128;
     for (int k = 0; k < K; ++k) {
-        a[static_cast<size_t>(k)] = static_cast<int8_t>((k & 1) ? 127 : -128);
-        b[static_cast<size_t>(k)] = static_cast<int8_t>((k & 2) ? -128 : 127);
+        const size_t k1 = static_cast<size_t>(k);
+        const size_t kk = static_cast<size_t>(K);
+        a[k1] = (k & 1) ? 127 : lo;
+        b[k1] = (k & 2) ? lo : 127;
+        a[kk + k1] = 127;
+        b[kk + k1] = 127;
+        a[2 * kk + k1] = lo;
+        b[2 * kk + k1] = lo;
     }
 
     if (!gemm.prepare_job(M, N, K, b.data()) || !gemm.prepare_attempt_a(a.data())) {
@@ -473,4 +487,9 @@ extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
            cpu_words.size(), t_gpu, t_cpu);
     fflush(stdout);
     return 0;
+}
+
+extern "C" int cp_opencl_run_gemm_align_test(int device_index) {
+    const int rc = run_gemm_align_test(device_index, false);
+    return rc != 0 ? rc : run_gemm_align_test(device_index, true);
 }

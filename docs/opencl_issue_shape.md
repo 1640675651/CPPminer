@@ -49,16 +49,25 @@ Asm is opt-in only; it is not part of `auto`.
 
 | Type | Flag | Accumulation |
 |------|------|--------------|
-| **auto** (default) | `--ocl-cpm-type auto` | **mad24** on AMD GCN gfx6-8 with `--ocl-issue auto`, otherwise **float** |
+| **auto** (default) | `--ocl-cpm-type auto` | **mad24** on AMD GCN gfx6-8 and Adreno (constant-64 operands) with `--ocl-issue auto`, otherwise **float** |
 | **float** | `--ocl-cpm-type float` | `float4 mad` into a cpm panel, flushed to int32 each KR |
 | **int** | `--ocl-cpm-type int` | int8 to int32 lanes, `int4` mul+add straight into the int32 tile (no panel) |
-| **mad24** | `--ocl-cpm-type mad24` | scalar `mad24` straight into the int32 tile (native only on AMD) |
+| **mad24** | `--ocl-cpm-type mad24` | scalar `mad24` straight into the int32 tile; on Adreno two MACs per `mad24` (see below) |
 
 Only applies when the scalar nest is built (no int8 dot backend, or `--ocl-issue broadcast`);
 otherwise the miner warns that the flag is ignored. `int` and `mad24` update the int32 tile on
 every MAC, so the kernel fully unrolls every loop over it to keep it in registers. Float keeps
 its panel because float is only exact below 2^24, so it must be flushed every KR.
 `CP_OCL_GCN=1/0` overrides the GCN detection used by `auto`.
+
+**Packed mad24** (`CASE32_MAD24X2`) puts two columns of B into one 24-bit operand, so every `mad24`
+does two MACs. It needs constant-64 operands: a small prep pass takes the 64 out of A and B, which
+leaves noise in [-63, 63]; 8 products then always fit a 16-bit half (8 x 63 x 63 = 31752), so the
+result is exact, and the 64s are added back from precomputed sums at every milestone. A second
+kernel hashes the message words. It is the default for `mad24` on Adreno (GPUs without an int8 dot
+product) and off elsewhere; `CP_OCL_MAD24_PACK=1/0` overrides that. `CP_OCL_MAD24_IMAGE=1/0` selects
+image or buffer reads (default: images on Adreno). With `CP_OCL_CONST64=0`, `--cpu-gen`,
+`--ocl-lds on` or `--ocl-double-buff on` the one-value loops run instead.
 
 ### LDS staging (`--ocl-lds`)
 

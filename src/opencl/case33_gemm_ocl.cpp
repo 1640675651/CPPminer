@@ -281,10 +281,117 @@ const char *Case33GemmOcl::cpm_type_name() const {
     case Case32OclCpmType::Int:
         return "int";
     case Case32OclCpmType::Mad24:
-        return "mad24";
+        return pack2_active_ ? "mad24, packed" : "mad24";
     default:
         return "float";
     }
+}
+
+/* Packed mad24: extra kernels and the buffers that depend on the matrix size. */
+void Case33GemmOcl::release_pack2_buffers_() {
+    for (cl_mem *m : {&a_view_, &b_view_, &a_corr_, &b_corr_}) {
+        if (*m) {
+            clReleaseMemObject(*m);
+            *m = nullptr;
+        }
+    }
+}
+
+void Case33GemmOcl::release_pack2_kernels_() {
+    for (cl_kernel *k : {&scan_kernel_, &pack2_prep_a_, &pack2_prep_b_}) {
+        if (*k) {
+            clReleaseKernel(*k);
+            *k = nullptr;
+        }
+    }
+}
+
+/* After a_buf_/b_buf_ are allocated: image views (Adreno) and the per-panel sums. */
+bool Case33GemmOcl::alloc_pack2_buffers_(size_t a_bytes, size_t b_bytes) {
+    release_pack2_buffers_();
+    if (!pack2_active_) {
+        return true;
+    }
+    /* one int per row (column) and KR panel: 1 / KR of the matrix bytes, 4 bytes each */
+    a_corr_ = ocl_.alloc_buffer(a_bytes / case32::kKR * sizeof(cl_int), CL_MEM_READ_WRITE);
+    b_corr_ = ocl_.alloc_buffer(b_bytes / case32::kKR * sizeof(cl_int), CL_MEM_READ_WRITE);
+    if (!a_corr_ || !b_corr_) {
+        return false;
+    }
+    if (!pack2_image_) {
+        return true;
+    }
+    size_t max_texels = 0;
+    (void)clGetDeviceInfo(ocl_.device, CL_DEVICE_IMAGE_MAX_BUFFER_SIZE, sizeof(max_texels),
+                          &max_texels, nullptr);
+    const size_t bytes[2] = {a_bytes, b_bytes};
+    const cl_mem bufs[2] = {a_buf_, b_buf_};
+    cl_mem *views[2] = {&a_view_, &b_view_};
+    for (int i = 0; i < 2; ++i) {
+        cl_image_format fmt;
+        fmt.image_channel_order = CL_RGBA;
+        fmt.image_channel_data_type = CL_SIGNED_INT32;
+        cl_image_desc desc;
+        std::memset(&desc, 0, sizeof(desc));
+        desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+        desc.image_width = bytes[i] / 16;
+        desc.buffer = bufs[i];
+        cl_int err = CL_SUCCESS;
+        if (desc.image_width > max_texels) {
+            std::fprintf(stderr, "[ocl] matrix too large for this GPU's image buffers (%zu > %zu "
+                                 "texels); use a smaller --m/--n or CP_OCL_MAD24_IMAGE=0\n",
+                         desc.image_width, max_texels);
+            return false;
+        }
+        *views[i] = clCreateImage(ocl_.context, CL_MEM_READ_ONLY, &fmt, &desc, nullptr, &err);
+        if (err != CL_SUCCESS) {
+            *views[i] = nullptr;
+            std::fprintf(stderr, "[ocl] clCreateImage (matrix view) failed: %s\n",
+                         OpenClContext::error_string(err).c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+/* In place after every prepack: take the constant 64 out, store the panel sums (and pair B's
+   columns). Must run exactly once per freshly packed matrix. */
+bool Case33GemmOcl::run_pack2_prep_(bool is_a) {
+    if (!pack2_active_) {
+        return true;
+    }
+    cl_kernel k = is_a ? pack2_prep_a_ : pack2_prep_b_;
+    cl_int err = clSetKernelArg(k, 0, sizeof(cl_mem), is_a ? &a_buf_ : &b_buf_);
+    err |= clSetKernelArg(k, 1, sizeof(cl_mem), is_a ? &a_corr_ : &b_corr_);
+    const size_t global = static_cast<size_t>(blocks_k_) *
+                          (is_a ? static_cast<size_t>(M_) / 4 : static_cast<size_t>(N_) / 8);
+    if (err == CL_SUCCESS) {
+        err = clEnqueueNDRangeKernel(ocl_.queue, k, 1, nullptr, &global, nullptr, 0, nullptr,
+                                     nullptr);
+    }
+    if (err != CL_SUCCESS) {
+        std::fprintf(stderr, "[ocl] packed mad24 prep (%s) failed: %s\n", is_a ? "A" : "B",
+                     OpenClContext::error_string(err).c_str());
+        return false;
+    }
+    return true;
+}
+
+bool Case33GemmOcl::ensure_msg_buf_() {
+    if (!pack2_active_) {
+        return true;
+    }
+    const size_t bytes = static_cast<size_t>(macro_batch_) *
+                         static_cast<size_t>(case32::hash_tiles_per_macro()) * 16 * sizeof(cl_uint);
+    if (msg_buf_ && msg_buf_bytes_ >= bytes) {
+        return true;
+    }
+    if (msg_buf_) {
+        clReleaseMemObject(msg_buf_);
+    }
+    msg_buf_ = ocl_.alloc_buffer(bytes, CL_MEM_READ_WRITE);
+    msg_buf_bytes_ = msg_buf_ ? bytes : 0;
+    return msg_buf_ != nullptr;
 }
 
 void Case33GemmOcl::set_use_lds(int on) {
@@ -296,6 +403,12 @@ void Case33GemmOcl::set_double_buffer(int on) {
 }
 
 Case33GemmOcl::~Case33GemmOcl() {
+    release_pack2_buffers_();
+    release_pack2_kernels_();
+    if (msg_buf_) {
+        clReleaseMemObject(msg_buf_);
+        msg_buf_ = nullptr;
+    }
     if (kernel_) {
         clReleaseKernel(kernel_);
         kernel_ = nullptr;
@@ -360,7 +473,9 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         const bool gcn =
                 scalar && resolved_cpm_type_ == Case32OclCpmType::Mad24 && issue_mode_ != 2;
         const bool cpm_int = resolved_cpm_type_ == Case32OclCpmType::Int;
-        const char *label = gcn ? "scalar mad24 (no int8 dot)"
+        const bool pack2 = gcn && pack2_;
+        const char *label = pack2 ? "packed mad24, 2 MACs each (no int8 dot)"
+                          : gcn   ? "scalar mad24 (no int8 dot)"
                                 : dot_backend_label(backend, issue_mode_, cpm_int);
 
         if (use_dpas && !configure_dpas_(label)) {
@@ -457,7 +572,11 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                     build_opts += " -DCASE32_GCN_PLAIN_MUL=1";
                 }
             }
-            std::printf("[ocl] GCN kernel options:%s\n",
+            if (pack2) {
+                build_opts += " -DCASE32_MAD24X2=1 -DCASE32_MAD24X2_IMAGE=";
+                build_opts += pack2_image_ ? "1" : "0";
+            }
+            std::printf("[ocl] mad24 kernel options:%s\n",
                         build_opts.substr(build_opts.find(" -DCASE32_GCN_MAD24")).c_str());
             std::fflush(stdout);
         } else if (scalar) {
@@ -534,6 +653,19 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
                 std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: kernel create FAILED",
                               label);
                 return false;
+            }
+            release_pack2_kernels_();
+            pack2_active_ = false;
+            if (pack2) {
+                scan_kernel_ = ocl_.create_kernel("case33_jackpot_scan");
+                pack2_prep_a_ = ocl_.create_kernel("case33_mad24x2_prep_a");
+                pack2_prep_b_ = ocl_.create_kernel("case33_mad24x2_prep_b");
+                if (!scan_kernel_ || !pack2_prep_a_ || !pack2_prep_b_) {
+                    std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: kernel create FAILED",
+                                  label);
+                    return false;
+                }
+                pack2_active_ = true;
             }
             adopted_backend_ = backend;
             using_integer_dot_ = use_dot;
@@ -672,6 +804,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
        through to the scalar backend; there use the direct mad24 nest (the float cpm panel
        spills on gfx803). Only with --ocl-issue auto; broadcast keeps the float panel.
        CP_OCL_GCN=1/0 overrides the GCN detection. */
+    const bool is_adreno = ocl_.device_name.find("Adreno") != std::string::npos;
     resolved_cpm_type_ = cpm_type_;
     if (cpm_type_ == Case32OclCpmType::Auto) {
         bool gcn_auto = vendor_is_amd && amd_gcn_pre_gfx9(ocl_.device_name);
@@ -682,7 +815,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         }
         resolved_cpm_type_ = (gcn_auto && issue_mode_ == 0) ? Case32OclCpmType::Mad24
                                                             : Case32OclCpmType::Float;
-    } else if (cpm_type_ == Case32OclCpmType::Mad24 && !vendor_is_amd) {
+    } else if (cpm_type_ == Case32OclCpmType::Mad24 && !vendor_is_amd && !is_adreno) {
         std::fprintf(stderr, "[ocl] note: --ocl-cpm-type mad24 is only native on AMD; "
                              "it may be slower than float or int on this device\n");
     }
@@ -697,6 +830,22 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         reqd_wg_size_ = case32::kMacroWorkItems;
     }
 
+    /* Packed mad24 (CASE32_MAD24X2, two MACs per mad24): exact only with constant-64 operands, so
+       every other operand mode keeps the one-value loops. On by default for Adreno, where
+       --ocl-cpm-type auto then means mad24; CP_OCL_MAD24_PACK=1/0 turns it on or off for any GPU
+       running the mad24 loop, CP_OCL_MAD24_IMAGE=1/0 selects image or buffer reads. */
+    auto env_flag = [](const char *name, bool def) {
+        const char *v = std::getenv(name);
+        return (v && v[0]) ? std::atoi(v) != 0 : def;
+    };
+    pack2_ = env_flag("CP_OCL_MAD24_PACK", is_adreno) && const64_ && issue_mode_ == 0 &&
+             !use_lds_ && !double_buffer_ && reqd_wg_size_ > 0 && !case32::wi_row_major() &&
+             case32::kNR == case32::hash_tile_nr() && case32::kMR >= 4 && case32::kNR >= 8;
+    pack2_image_ = env_flag("CP_OCL_MAD24_IMAGE", is_adreno);
+    if (pack2_ && is_adreno && cpm_type_ == Case32OclCpmType::Auto) {
+        resolved_cpm_type_ = Case32OclCpmType::Mad24;
+    }
+
     std::vector<Case32OclDotBackend> candidates;
     if (issue_mode_ == 1 && dot_policy_ != Case32OclDotPolicy::PinWmma &&
         dot_policy_ != Case32OclDotPolicy::PinDpas) {
@@ -709,8 +858,14 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
 
     bool built = false;
     for (Case32OclDotBackend backend : candidates) {
-        if (try_build(backend)) {
-            built = true;
+        built = try_build(backend);
+        if (!built && pack2_ && backend == Case32OclDotBackend::Scalar) {
+            std::fprintf(stderr, "[ocl] packed mad24 kernel unavailable (%s), using the one-value "
+                                 "loop\n", dpi_status_);
+            pack2_ = false;
+            built = try_build(backend);
+        }
+        if (built) {
             break;
         }
     }
@@ -1154,7 +1309,8 @@ bool Case33GemmOcl::init_context(const char *kernel_cl_path, int device_index,
     if (!ocl_.init(device_index, platform_filter)) {
         return false;
     }
-    const64_ = const64_req_ && gpu_prep;   /* the constant mode has no host prep path */
+    /* the constant mode has no host prep path, except for --align-test's own operands */
+    const64_ = const64_req_ && (gpu_prep || const64_host_operands_);
     if (!build_kernel_(kernel_cl_path)) {
         return false;
     }
@@ -1219,6 +1375,7 @@ bool Case33GemmOcl::prepare_job(int M, int N, int K, const int8_t *b_colmajor) {
 
     case32::prepack_b_coalesced(b_colmajor, N_, K_, blocks_k_, macro_cols_, &b_pre_host_);
 
+    release_pack2_buffers_(); /* views before their buffers */
     if (b_buf_) {
         clReleaseMemObject(b_buf_);
         b_buf_ = nullptr;
@@ -1228,11 +1385,13 @@ bool Case33GemmOcl::prepare_job(int M, int N, int K, const int8_t *b_colmajor) {
         a_buf_ = nullptr;
     }
 
-    b_buf_ = ocl_.alloc_buffer(b_pre_host_.size(), CL_MEM_READ_ONLY);
+    /* the packed mad24 prep rewrites both matrices in place */
+    const cl_mem_flags matrix_flags = pack2_active_ ? CL_MEM_READ_WRITE : CL_MEM_READ_ONLY;
+    b_buf_ = ocl_.alloc_buffer(b_pre_host_.size(), matrix_flags);
     a_buf_ = ocl_.alloc_buffer(
             static_cast<size_t>(M_ / case32::kMR) * static_cast<size_t>(blocks_k_) *
                     static_cast<size_t>(case32::kPanelA),
-            CL_MEM_READ_ONLY);
+            matrix_flags);
     if (!dummy_buf_) {
         dummy_buf_ = ocl_.alloc_buffer(sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
@@ -1240,12 +1399,18 @@ bool Case33GemmOcl::prepare_job(int M, int N, int K, const int8_t *b_colmajor) {
     if (!b_buf_ || !a_buf_ || !dummy_buf_) {
         return false;
     }
-    if (!ocl_.write_buffer(b_buf_, b_pre_host_.data(), b_pre_host_.size())) {
+    if (!alloc_pack2_buffers_(static_cast<size_t>(M_) * static_cast<size_t>(K_),
+                              b_pre_host_.size())) {
+        return false;
+    }
+    if (!ocl_.write_buffer(b_buf_, b_pre_host_.data(), b_pre_host_.size()) ||
+        !run_pack2_prep_(false)) {
         return false;
     }
 
     const char *dot_kind =
-            using_gcn_ ? "scalar mad24"
+            pack2_active_ ? "packed mad24"
+            : using_gcn_  ? "scalar mad24"
                        : dot_kind_short(adopted_backend_, issue_mode_,
                                         resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
@@ -1268,6 +1433,7 @@ bool Case33GemmOcl::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_s
         return false;
     }
 
+    release_pack2_buffers_(); /* views before their buffers */
     if (b_buf_) {
         clReleaseMemObject(b_buf_);
         b_buf_ = nullptr;
@@ -1282,8 +1448,10 @@ bool Case33GemmOcl::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_s
     const size_t a_bytes = static_cast<size_t>(macro_rows_) * static_cast<size_t>(blocks_k_) *
                            static_cast<size_t>(case32::kMacroKbBlockA);
 
-    b_buf_ = ocl_.alloc_buffer(b_bytes, CL_MEM_READ_ONLY);
-    a_buf_ = ocl_.alloc_buffer(a_bytes, CL_MEM_READ_ONLY);
+    /* the packed mad24 prep rewrites both matrices in place */
+    const cl_mem_flags matrix_flags = pack2_active_ ? CL_MEM_READ_WRITE : CL_MEM_READ_ONLY;
+    b_buf_ = ocl_.alloc_buffer(b_bytes, matrix_flags);
+    a_buf_ = ocl_.alloc_buffer(a_bytes, matrix_flags);
     if (!dummy_buf_) {
         dummy_buf_ = ocl_.alloc_buffer(sizeof(uint32_t), CL_MEM_READ_WRITE);
     }
@@ -1291,12 +1459,17 @@ bool Case33GemmOcl::prepare_job_gpu(int M, int N, int K, const uint8_t b_noise_s
         return false;
     }
 
-    if (!prep_.prepare_job_b(b_buf_, b_noise_seed, N_, K_, blocks_k_, macro_cols_)) {
+    if (!alloc_pack2_buffers_(a_bytes, b_bytes)) {
+        return false;
+    }
+    if (!prep_.prepare_job_b(b_buf_, b_noise_seed, N_, K_, blocks_k_, macro_cols_) ||
+        !run_pack2_prep_(false)) {
         return false;
     }
 
     const char *dot_kind =
-            using_gcn_ ? "scalar mad24"
+            pack2_active_ ? "packed mad24"
+            : using_gcn_  ? "scalar mad24"
                        : dot_kind_short(adopted_backend_, issue_mode_,
                                         resolved_cpm_type_ == Case32OclCpmType::Int);
     std::snprintf(backend_, sizeof(backend_),
@@ -1333,7 +1506,8 @@ bool Case33GemmOcl::prepare_attempt_gpu(const uint8_t *ab_seed, int ab_seed_len,
         return false;
     }
     return prep_.prepare_attempt_a(a_buf_, ab_seed, ab_seed_len, job_key, b_noise_seed, M_, K_,
-                                   blocks_k_, macro_rows_, salted, a_key_out);
+                                   blocks_k_, macro_rows_, salted, a_key_out) &&
+           run_pack2_prep_(true);
 }
 
 bool Case33GemmOcl::read_A_sig(int8_t *h_A_sig) {
@@ -1359,7 +1533,8 @@ bool Case33GemmOcl::prepare_attempt_a(const int8_t *a_rowmajor) {
         return false;
     }
     case32::prepack_a_coalesced(a_rowmajor, M_, K_, blocks_k_, macro_rows_, false, &a_pre_host_);
-    return ocl_.write_buffer(a_buf_, a_pre_host_.data(), a_pre_host_.size());
+    return ocl_.write_buffer(a_buf_, a_pre_host_.data(), a_pre_host_.size()) &&
+           run_pack2_prep_(true);
 }
 
 bool Case33GemmOcl::ensure_jackpot_bufs_() {
@@ -1426,11 +1601,13 @@ bool Case33GemmOcl::run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_
         }
     }
 
-    cl_mem tile_xor_dummy = tile_xor_out ? tile_xor_out : dummy_buf_;
+    /* packed mad24: message words to msg_buf_, hashed by scan_kernel_ below */
+    const bool scan_pass = pack2_active_ && !tile_xor_out;
+    cl_mem tile_xor_dummy = tile_xor_out ? tile_xor_out : (scan_pass ? msg_buf_ : dummy_buf_);
 
     cl_int err = CL_SUCCESS;
-    err |= clSetKernelArg(kernel_, 0, sizeof(cl_mem), &a_buf_);
-    err |= clSetKernelArg(kernel_, 1, sizeof(cl_mem), &b_buf_);
+    err |= clSetKernelArg(kernel_, 0, sizeof(cl_mem), a_view_ ? &a_view_ : &a_buf_);
+    err |= clSetKernelArg(kernel_, 1, sizeof(cl_mem), b_view_ ? &b_view_ : &b_buf_);
     err |= clSetKernelArg(kernel_, 2, sizeof(cl_mem), &tile_xor_dummy);
     err |= clSetKernelArg(kernel_, 3, sizeof(int), &N_);
     err |= clSetKernelArg(kernel_, 4, sizeof(int), &blocks_k_);
@@ -1448,6 +1625,10 @@ bool Case33GemmOcl::run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_
     err |= clSetKernelArg(kernel_, 16, sizeof(cl_mem), &out_rows_buf_);
     err |= clSetKernelArg(kernel_, 17, sizeof(cl_mem), &out_cols_buf_);
     err |= clSetKernelArg(kernel_, 18, sizeof(int), &fuse_jackpot);
+    if (pack2_active_) {
+        err |= clSetKernelArg(kernel_, 21, sizeof(cl_mem), &a_corr_);
+        err |= clSetKernelArg(kernel_, 22, sizeof(cl_mem), &b_corr_);
+    }
     if (err != CL_SUCCESS) {
         std::fprintf(stderr, "[ocl] clSetKernelArg failed\n");
         return false;
@@ -1474,6 +1655,28 @@ bool Case33GemmOcl::run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_
                                      nullptr, nullptr);
         if (err != CL_SUCCESS) {
             std::fprintf(stderr, "[ocl] clEnqueueNDRangeKernel failed: %s\n",
+                         OpenClContext::error_string(err).c_str());
+            return false;
+        }
+    }
+    if (scan_pass) {
+        const cl_mem bufs[5] = {a_key_buf_, bound_buf_, found_buf_, out_rows_buf_, out_cols_buf_};
+        err = clSetKernelArg(scan_kernel_, 0, sizeof(cl_mem), &msg_buf_);
+        err |= clSetKernelArg(scan_kernel_, 1, sizeof(int), &mb_begin);
+        err |= clSetKernelArg(scan_kernel_, 2, sizeof(int), &macro_rows_);
+        err |= clSetKernelArg(scan_kernel_, 3, sizeof(int), &macro_cols_);
+        for (cl_uint i = 0; i < 5; ++i) {
+            err |= clSetKernelArg(scan_kernel_, 4 + i, sizeof(cl_mem), &bufs[i]);
+        }
+        /* global size = the word stride the GEMM kernel used */
+        const size_t global = static_cast<size_t>(batch_count) *
+                              static_cast<size_t>(case32::hash_tiles_per_macro());
+        if (err == CL_SUCCESS) {
+            err = clEnqueueNDRangeKernel(ocl_.queue, scan_kernel_, 1, nullptr, &global, nullptr, 0,
+                                         nullptr, nullptr);
+        }
+        if (err != CL_SUCCESS) {
+            std::fprintf(stderr, "[ocl] jackpot scan launch failed: %s\n",
                          OpenClContext::error_string(err).c_str());
             return false;
         }
@@ -1513,7 +1716,7 @@ bool Case33GemmOcl::scan_for_share(const uint32_t a_key8[8], const uint32_t boun
     if (!available_ || !a_key8 || !bound) {
         return false;
     }
-    if (!ensure_jackpot_bufs_()) {
+    if (!ensure_jackpot_bufs_() || !ensure_msg_buf_()) {
         return false;
     }
 

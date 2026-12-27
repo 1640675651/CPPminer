@@ -76,6 +76,7 @@
 #define MICRO_N (MACRO_N / NR)
 #endif
 #define HASH_MICRO_N (MACRO_N / HASH_NR)
+#define HASH_PER_MACRO (MICRO_M * HASH_MICRO_N)
 #ifndef KG_SLICE_B
 #define KG_SLICE_B (NR * RANK)
 #endif
@@ -568,7 +569,7 @@ inline void case32_copy_bytes(__global const uchar *src, __local uchar *dst, int
 }
 #endif
 
-#if !defined(CASE32_WMMA) && !defined(CASE32_DPAS)
+#if !defined(CASE32_WMMA) && !defined(CASE32_DPAS) && !defined(CASE32_MAD24X2)
 #ifdef CASE32_REQD_WG
 /* Host passes the exact launch local size when one macro block fits a work-group. */
 __attribute__((reqd_work_group_size(CASE32_REQD_WG, 1, 1)))
@@ -882,6 +883,269 @@ __kernel void case33_macro_gemm_xor(__global const char *a_pre, __global const c
     if (out_t_cols != 0) {
         *out_t_cols = t_cols;
     }
+}
+#elif defined(CASE32_MAD24X2)
+
+/* =====================================================================================
+ * Packed mad24 path (--ocl-cpm-type mad24 with constant-64 operands, -DCASE32_MAD24X2=1):
+ * two int8 MACs per 24-bit multiply-add, for GPUs without an int8 dot product.
+ *
+ * Constant-64 operands are 64 + noise with noise in [-63, 63]. The prep kernels below take the
+ * 64 out again, so with a = A - 64 and b = B - 64 two columns fit one 24-bit operand:
+ *     mad24(a, b_even + 65536 * b_odd, p)  adds a*b_even to the low half of p
+ *                                          and a*b_odd to the high half.
+ * A half takes 8 products between splits: 8 * 63 * 63 = 31752 < 32768, so it never overflows
+ * and the result is exact for every input of this mode. (More products per split would not be;
+ * neither would operands that still contain the 64, or signal matrices other than constant.)
+ *
+ * The 64s come back once per milestone panel (KR = 128 k), from the per-panel sums the prep
+ * kernels store:   sum(A*B) = sum(a*b) + 64*sum(a) + 64*sum(b) + 128*64*64
+ * Each split leaves a bias of 32768 in the low half; 16 splits per panel add 524288, which is
+ * exactly 128*64*64, so the even columns need no constant and no bias removal.
+ *
+ * The 16 message words per hash tile go to tile_xor and case33_jackpot_scan hashes them in a
+ * second launch: BLAKE3 in this kernel raises its register count, and Adreno halves the thread
+ * width above 384 B per work item (Adreno 619: 52 -> 35 GMAC/s).
+ * CASE32_MAD24X2_IMAGE=1 reads A and B through image1d_buffer views (Adreno: faster loads,
+ * fewer registers than global pointers).
+ * ===================================================================================== */
+#if !CASE32_UNSIGNED
+#error CASE32_MAD24X2 is only exact with constant-64 operands (CASE32_UNSIGNED)
+#endif
+#if (MR != 4 && MR != 8) || (NR != 8 && NR != 16) || HASH_NR != NR || KR != 128 || RANK != 4 || \
+        !defined(CASE32_COALESCE) || CASE32_USE_LDS || CASE32_WI_ROWMAJOR
+#error CASE32_MAD24X2 needs a 4x8, 8x8 or 8x16 tile and the coalesced prepack without LDS
+#endif
+#ifndef CASE32_MAD24X2_IMAGE
+#define CASE32_MAD24X2_IMAGE 0
+#endif
+#define X2_STRIDE_A (MACRO_M / 4) /* int4 per k group */
+#define X2_STRIDE_B (MACRO_N / 4)
+
+/* sum of the 4 bytes of every word, bytes in [1, 127], as two 16-bit halves */
+#define X2_BYTES(w) (((w) & 0x00ff00ffu) + (((w) >> 8) & 0x00ff00ffu))
+#define X2_HALVES(s) (((s) & 0xffffu) + ((s) >> 16))
+
+/* A in place: bytes A -> A - 64. a_corr[panel block][row] = 64 * sum(A - 64) over the panel.
+ * One item per 4 rows of a (macro row, kb) block. */
+__kernel void case33_mad24x2_prep_a(__global uint4 *a, __global int4 *a_corr) {
+    const size_t g = get_global_id(0);
+    const size_t r = g % X2_STRIDE_A, blk = g / X2_STRIDE_A;
+    __global uint4 *p = a + blk * KGROUPS * X2_STRIDE_A + r;
+    uint4 s = 0;
+    for (int kg = 0; kg < KGROUPS; ++kg) {
+        const uint4 w = p[kg * X2_STRIDE_A];
+        s += X2_BYTES(w);
+        p[kg * X2_STRIDE_A] = (w + 0x40404040u) ^ 0x80808080u;
+    }
+    a_corr[g] = (as_int4(X2_HALVES(s)) - 64 * KR) * 64;
+}
+
+/* B in place: per column pair and two k steps one word {even.k, even.k+1, odd.k, odd.k+1}, bytes
+ * B - 64 + 128. b_corr: 64 * sum(B - 64) for the even columns, then 64 * sum(B) for the odd ones
+ * (their 128*64*64 included). One item per 8 columns of a (macro column, kb) block. */
+__kernel void case33_mad24x2_prep_b(__global uint4 *b, __global int4 *b_corr) {
+    const size_t g = get_global_id(0);
+    const size_t c = g % (X2_STRIDE_B / 2), blk = g / (X2_STRIDE_B / 2);
+    __global uint4 *p = b + blk * KGROUPS * X2_STRIDE_B + 2 * c;
+    uint4 se = 0, so = 0;
+    for (int kg = 0; kg < KGROUPS; ++kg) {
+        const uint4 c0 = p[kg * X2_STRIDE_B], c1 = p[kg * X2_STRIDE_B + 1];
+        uint4 e = (uint4)(c0.s02, c1.s02), d = (uint4)(c0.s13, c1.s13);
+        se += X2_BYTES(e);
+        so += X2_BYTES(d);
+        e += 0x40404040u;
+        d += 0x40404040u;
+        p[kg * X2_STRIDE_B] = (e & 0xffffu) | (d << 16);
+        p[kg * X2_STRIDE_B + 1] = (e >> 16) | (d & 0xffff0000u);
+    }
+    b_corr[2 * g] = (as_int4(X2_HALVES(se)) - 64 * KR) * 64;
+    b_corr[2 * g + 1] = as_int4(X2_HALVES(so)) * 64;
+}
+
+/* work-group -> macro block: the same super-tile map as the generic kernel */
+inline void x2_macro_tile(int mb, int macro_rows, int macro_cols, int *im, int *jm) {
+    if ((macro_rows % SWZ_IM) == 0 && (macro_cols % SWZ_JM) == 0) {
+        const int super_rows = macro_rows / SWZ_IM;
+        const int super_id = mb / (SWZ_IM * SWZ_JM);
+        const int within = mb - super_id * (SWZ_IM * SWZ_JM);
+        const int super_col = super_id / super_rows;
+        const int super_row = super_id - super_col * super_rows;
+        *im = super_row * SWZ_IM + (within % SWZ_IM);
+        *jm = super_col * SWZ_JM + (within / SWZ_IM);
+    } else {
+        *jm = mb / macro_rows;
+        *im = mb - *jm * macro_rows;
+    }
+}
+
+#if CASE32_MAD24X2_IMAGE
+#define X2_MAT __read_only image1d_buffer_t
+#define X2_LD(m, i) read_imagei(m, (int)(i))
+#else
+#define X2_MAT __global const int4 *
+#define X2_LD(m, i) (m)[i]
+#endif
+
+/* X2_R(M): M(h) for every 4 rows; X2_S(M): M(s) for every 8 columns;
+ * X2_P(M, h): M(h, n, s, c) for every column pair n = pair c of strip s. */
+#if MR == 8
+#define X2_R(M) M(0) M(1)
+#else
+#define X2_R(M) M(0)
+#endif
+#if NR == 16
+#define X2_S(M) M(0) M(1)
+#define X2_P(M, h) M(h, 0, 0, s0) M(h, 1, 0, s1) M(h, 2, 0, s2) M(h, 3, 0, s3) \
+                   M(h, 4, 1, s0) M(h, 5, 1, s1) M(h, 6, 1, s2) M(h, 7, 1, s3)
+#else
+#define X2_S(M) M(0)
+#define X2_P(M, h) M(h, 0, 0, s0) M(h, 1, 0, s1) M(h, 2, 0, s2) M(h, 3, 0, s3)
+#endif
+
+#define X2_DECL_SUM(h, n, s, c) int4 l##h##n = 0, u##h##n = 0;
+#define X2_SUMS(h) X2_P(X2_DECL_SUM, h)
+#define X2_DECL_ACC(h, n, s, c) int4 p##h##n = 0x8000;
+#define X2_ACCS(h) X2_P(X2_DECL_ACC, h)
+#define X2_SPLIT1(h, n, s, c) l##h##n += p##h##n & 0xffff; u##h##n += p##h##n >> 16;
+#define X2_SPLIT(h) X2_P(X2_SPLIT1, h)
+#define X2_MAC(h, n, s, c) p##h##n = mad24(v##h, (int4)(w##s.c), p##h##n);
+#define X2_ROW(h) X2_P(X2_MAC, h)
+#define X2_LOAD_A(h) const int4 a##h = X2_LD(a_mat, ao + o_a + h);
+#define X2_LOAD_B(s) const uint4 q##s = as_uint4(X2_LD(b_mat, bo + o_b + 2 * s)), \
+                                 r##s = as_uint4(X2_LD(b_mat, bo + o_b + 2 * s + 1));
+/* even + 65536 * odd, exact: |.| <= 63 * 65537 */
+#define X2_PAIR(q) (as_int4((q) & 0x00ff00ffu) - 0x00800080)
+#define X2_V0(h) const int4 v##h = (a##h << 24) >> 24;
+#define X2_V1(h) const int4 v##h = (a##h << 16) >> 24;
+#define X2_V2(h) const int4 v##h = (a##h << 8) >> 24;
+#define X2_V3(h) const int4 v##h = a##h >> 24;
+#define X2_W0(s) const int4 w##s = X2_PAIR(q##s);
+#define X2_W1(s) const int4 w##s = X2_PAIR(q##s >> 8);
+#define X2_W2(s) const int4 w##s = X2_PAIR(r##s);
+#define X2_W3(s) const int4 w##s = X2_PAIR(r##s >> 8);
+#define X2_KGROUP(i)                                                            \
+    {                                                                           \
+        const int o_a = (kf + (i)) * X2_STRIDE_A, o_b = (kf + (i)) * X2_STRIDE_B; \
+        X2_R(X2_LOAD_A) X2_S(X2_LOAD_B)                                         \
+        { X2_R(X2_V0) X2_S(X2_W0) X2_R(X2_ROW) }                                \
+        { X2_R(X2_V1) X2_S(X2_W1) X2_R(X2_ROW) }                                \
+        { X2_R(X2_V2) X2_S(X2_W2) X2_R(X2_ROW) }                                \
+        { X2_R(X2_V3) X2_S(X2_W3) X2_R(X2_ROW) }                                \
+    }
+#define X2_CORR_A(h) const int4 ra##h = a_corr[ca + h];
+#define X2_CORR_B(s) const int4 be##s = b_corr[cb + 2 * s], bd##s = b_corr[cb + 2 * s + 1];
+#define X2_FIX1(h, n, s, c) l##h##n += ra##h + (int4)(be##s.c); u##h##n += ra##h + (int4)(bd##s.c); \
+                            t ^= l##h##n ^ u##h##n;
+#define X2_FIX(h) X2_P(X2_FIX1, h)
+
+#ifdef CASE32_REQD_WG
+__attribute__((reqd_work_group_size(CASE32_REQD_WG, 1, 1)))
+#endif
+__kernel void case33_macro_gemm_xor(X2_MAT a_mat, X2_MAT b_mat, __global uint *tile_xor, int N,
+                                    int blocks_k, int blocks_per_milestone, int num_milestones,
+                                    int tile_count, int macro_rows, int macro_cols,
+                                    int xor_after_milestone, int mb_begin, int compact_xor,
+                                    __global const uint *a_key8, __global const uint *bound,
+                                    __global int *found_flag, __global int *out_t_rows,
+                                    __global int *out_t_cols, int fuse_jackpot, int micro_m_begin,
+                                    int micro_m_count, __global const int4 *a_corr,
+                                    __global const int4 *b_corr) {
+    int ao, bo, ca, cb, stride;
+    __global uint *mw;
+    {
+        const int lid = (int)get_local_id(0);
+        const int tr = micro_m_begin + lid % micro_m_count, tc = lid / micro_m_count;
+        int im, jm;
+        x2_macro_tile(mb_begin + (int)get_group_id(0), macro_rows, macro_cols, &im, &jm);
+        ca = im * blocks_k * X2_STRIDE_A + tr * (MR / 4);
+        cb = jm * blocks_k * X2_STRIDE_B + tc * (NR / 4);
+        ao = im * blocks_k * KGROUPS * X2_STRIDE_A + tr * (MR / 4);
+        bo = jm * blocks_k * KGROUPS * X2_STRIDE_B + tc * (NR / 4);
+        if (fuse_jackpot) {
+            /* 16 words per tile, word-major over the launch, read by case33_jackpot_scan */
+            stride = (int)get_num_groups(0) * HASH_PER_MACRO;
+            mw = tile_xor + (int)get_group_id(0) * HASH_PER_MACRO + tr * HASH_MICRO_N + tc;
+        } else {
+            /* every milestone word, as in the generic kernel */
+            stride = tile_count;
+            mw = tile_xor + (im * MICRO_M + tr) * (N / HASH_NR) + jm * HASH_MICRO_N + tc;
+        }
+    }
+    X2_R(X2_SUMS)
+    for (int kb = 0; kb < blocks_k; ++kb) {
+        for (int kf = kb * KGROUPS; kf < (kb + 1) * KGROUPS; kf += 2) {
+            X2_R(X2_ACCS)
+            X2_KGROUP(0)
+            X2_KGROUP(1)
+            X2_R(X2_SPLIT)
+        }
+        int4 t = 0;
+        {
+            X2_R(X2_CORR_A)
+            X2_S(X2_CORR_B)
+            X2_R(X2_FIX)
+        }
+        ca += X2_STRIDE_A;
+        cb += X2_STRIDE_B;
+        const uint x = as_uint(t.s0 ^ t.s1 ^ t.s2 ^ t.s3);
+        if (fuse_jackpot) {
+            const uint y = (kb + PP_JACKPOT_WORDS < num_milestones) ? pp_rotl32(x, PP_LROT) : x;
+            __global uint *m = mw + (size_t)(kb % PP_JACKPOT_WORDS) * (size_t)stride;
+            *m = kb < PP_JACKPOT_WORDS ? y : (*m ^ y);
+        } else {
+            mw[(size_t)kb * (size_t)stride] = x;
+        }
+    }
+}
+
+/* BLAKE3 keyed single block as b3_compress64, with state and message in named registers: Adreno puts
+ * run-time indexed private arrays in local memory. */
+#define X2_G(a, b, c, d, mx, my)              \
+    a += b + (mx); d = rotate(d ^ a, 16u);    \
+    c += d;        b = rotate(b ^ c, 20u);    \
+    a += b + (my); d = rotate(d ^ a, 24u);    \
+    c += d;        b = rotate(b ^ c, 25u);
+#define X2_ROUND(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, ma, mb, mc, md, me, mf) \
+    X2_G(v0, v4, v8, vc, m0, m1) X2_G(v1, v5, v9, vd, m2, m3)                    \
+    X2_G(v2, v6, va, ve, m4, m5) X2_G(v3, v7, vb, vf, m6, m7)                    \
+    X2_G(v0, v5, va, vf, m8, m9) X2_G(v1, v6, vb, vc, ma, mb)                    \
+    X2_G(v2, v7, v8, vd, mc, md) X2_G(v3, v4, v9, ve, me, mf)
+
+/* Second launch: one item per hash tile of the launch above. Global size == its word stride. */
+__kernel void case33_jackpot_scan(__global const uint *msg_words, int mb_begin, int macro_rows,
+                                  int macro_cols, __global const uint *a_key8,
+                                  __global const uint *bound, __global int *found_flag,
+                                  __global int *out_t_rows, __global int *out_t_cols) {
+    const size_t t = get_global_id(0), stride = get_global_size(0);
+#define X2_W(i) msg_words[(size_t)(i) * stride + t]
+    const uint m0 = X2_W(0), m1 = X2_W(1), m2 = X2_W(2), m3 = X2_W(3), m4 = X2_W(4)
+              , m5 = X2_W(5), m6 = X2_W(6), m7 = X2_W(7), m8 = X2_W(8), m9 = X2_W(9)
+              , ma = X2_W(10), mb = X2_W(11), mc = X2_W(12), md = X2_W(13), me = X2_W(14)
+              , mf = X2_W(15);
+    uint v0 = a_key8[0], v1 = a_key8[1], v2 = a_key8[2], v3 = a_key8[3];
+    uint v4 = a_key8[4], v5 = a_key8[5], v6 = a_key8[6], v7 = a_key8[7];
+    uint v8 = 0x6A09E667u, v9 = 0xBB67AE85u, va = 0x3C6EF372u, vb = 0xA54FF53Au;
+    uint vc = 0u, vd = 0u, ve = 64u, vf = 0x1Bu;
+    X2_ROUND(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, ma, mb, mc, md, me, mf)
+    X2_ROUND(m2, m6, m3, ma, m7, m0, m4, md, m1, mb, mc, m5, m9, me, mf, m8)
+    X2_ROUND(m3, m4, ma, mc, md, m2, m7, me, m6, m5, m9, m0, mb, mf, m8, m1)
+    X2_ROUND(ma, m7, mc, m9, me, m3, md, mf, m4, m0, mb, m2, m5, m8, m1, m6)
+    X2_ROUND(mc, md, m9, mb, mf, ma, me, m8, m7, m2, m5, m3, m0, m1, m6, m4)
+    X2_ROUND(m9, me, mb, m5, m8, mc, mf, m1, md, m3, m0, ma, m2, m6, m4, m7)
+    X2_ROUND(mb, mf, m5, m0, m1, m9, m8, m6, me, ma, m2, mc, m3, m4, m7, md)
+    const uint digest[8] = {v0 ^ v8, v1 ^ v9, v2 ^ va, v3 ^ vb, v4 ^ vc, v5 ^ vd, v6 ^ ve, v7 ^ vf};
+    if (!digest_beats_target(digest, bound)) {
+        return;
+    }
+    if (atomic_cmpxchg(found_flag, 0, 1) != 0) {
+        return;
+    }
+    int im, jm;
+    x2_macro_tile(mb_begin + (int)(t / HASH_PER_MACRO), macro_rows, macro_cols, &im, &jm);
+    const int in = (int)(t % HASH_PER_MACRO);
+    *out_t_rows = im * MACRO_M + (in / HASH_MICRO_N) * MR;
+    *out_t_cols = jm * MACRO_N + (in % HASH_MICRO_N) * HASH_NR;
 }
 #elif defined(CASE32_WMMA)
 

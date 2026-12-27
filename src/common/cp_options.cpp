@@ -111,7 +111,7 @@ static void print_usage(void)
     printf("  --ocl-dot MODE     OpenCL dot backend: auto (default), sudot, sdot4, khr,\n");
     printf("                     force-khr, asm, wmma, dpas, or off\n");
     printf("  --ocl-cpm-type T   OpenCL scalar (no int8 dot) MAC: auto (default), float, int,\n");
-    printf("                     or mad24 (auto = mad24 on AMD GCN gfx6-8, else float)\n");
+    printf("                     or mad24 (auto = mad24 on AMD GCN gfx6-8 and Adreno, else float)\n");
     printf("  --ocl-lds on|off   OpenCL stage A/B in local memory (default off)\n");
     printf("  --ocl-double-buff on|off  OpenCL register double-buffered GEMM loop (default off;\n");
     printf("                     faster on some GPUs, more registers: may spill on others)\n");

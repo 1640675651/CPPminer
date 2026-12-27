@@ -44,7 +44,7 @@ struct Case33GemmOcl {
     void set_cpm_type(Case32OclCpmType type) { cpm_type_ = type; }
     /* True when the adopted kernel is the scalar broadcast/mad24 nest. */
     bool cpm_type_used() const { return cpm_type_used_; }
-    /* Resolved nest: "float", "int", or "mad24". */
+    /* Resolved nest: "float", "int", "mad24" or "mad24, packed". */
     const char *cpm_type_name() const;
     /* Stage A/B panels in __local (CASE32_USE_LDS). Default off. */
     void set_use_lds(int on);
@@ -56,6 +56,9 @@ struct Case33GemmOcl {
        const64() tells whether it is active. */
     void set_const64(bool on) { const64_req_ = on; }
     bool const64() const { return const64_; }
+    /* --align-test only: the caller's host matrices hold bytes in [1, 127] and may run the
+       constant-64 kernels without GPU prep. */
+    void set_const64_host_operands(bool on) { const64_host_operands_ = on; }
     bool double_buffer() const { return double_buffer_; }
 
 
@@ -140,6 +143,13 @@ private:
 
     bool ensure_jackpot_bufs_();
 
+    /* Packed mad24 (CASE32_MAD24X2); all no-ops for the other kernels. */
+    bool alloc_pack2_buffers_(size_t a_bytes, size_t b_bytes);
+    bool run_pack2_prep_(bool is_a);
+    bool ensure_msg_buf_();
+    void release_pack2_buffers_();
+    void release_pack2_kernels_();
+
     bool run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_xor_out = nullptr);
 
 
@@ -190,6 +200,10 @@ private:
     bool double_buffer_ = false;
     bool const64_req_ = false;
     bool const64_ = false;   // also builds the GEMM with CASE32_UNSIGNED
+    bool const64_host_operands_ = false;
+    bool pack2_ = false;        /* packed mad24 wanted for the scalar mad24 loop */
+    bool pack2_active_ = false; /* ... and kernel_ is that kernel */
+    bool pack2_image_ = false;  /* it reads A/B through image1d_buffer views */
     int reqd_wg_size_ = 0; /* > 0: kernel built with reqd_work_group_size(n,1,1) */
     int wmma_arch_ = 0;       /* Wmma backend: 11 (gfx11) or 12 (gfx12) */
     int wmma_g12_ksplit_ = 0; /* gfx12 A/B k mapping (CP_OCL_WMMA_G12_KSPLIT) */
@@ -224,6 +238,16 @@ private:
     cl_mem b_buf_ = nullptr;
 
     cl_mem dummy_buf_ = nullptr;
+
+    cl_kernel scan_kernel_ = nullptr;
+    cl_kernel pack2_prep_a_ = nullptr;
+    cl_kernel pack2_prep_b_ = nullptr;
+    cl_mem msg_buf_ = nullptr;
+    size_t msg_buf_bytes_ = 0;
+    cl_mem a_view_ = nullptr;
+    cl_mem b_view_ = nullptr;
+    cl_mem a_corr_ = nullptr;
+    cl_mem b_corr_ = nullptr;
 
     cl_mem a_key_buf_ = nullptr;
 
