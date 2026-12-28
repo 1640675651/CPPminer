@@ -292,33 +292,35 @@ static int tree_test(remote_handle64 h, size_t bytes) {
                root_us / 1e3, copy_us / 1e3, upd_bad ? "WRONG" : "right");
         bad += !ok;
         if (zero) {
-            /* The miner's constant-64 signal A: the DSP tree covers all rows but the last
-             * ones, which the host hashes.. */
+            /* The miner's constant-64 signal A: the hashes of the constant 256-chunk blocks come
+             * from the DSP tree (level 8), the random row's from the host, and the root is
+             * merged from those. The host-hashed blocks must be the same. */
             const size_t extra = 4096;
+            const int blocks = (int)(chunks / 256);
             int8_t *more = malloc(bytes + extra);
-            if (!more) return 1;
-            memcpy(more, data, bytes);
-            fill(more + bytes, extra, 33);
-            /* Undo the updates above: the tree hashes constant data. */
+            uint8_t *roots = malloc(((size_t)blocks + 1) * 32);
+            if (!more || !roots || chunks % 256) return 1;
             memset(more, g_fill, bytes);
+            memcpy(roots, (const uint8_t *)nodes + pearl_matrix_tree_level_offset(chunks, 8) * 32,
+                   (size_t)blocks * 32);
             int pre_bad = 0;
+            for (int b = 0; b < blocks; b++) {
+                uint8_t got[32];
+                pearl_keyed_subtree_cv(key, (uint64_t)b * 256, more + (size_t)b * 256 * 1024, 256, got);
+                pre_bad += memcmp(got, roots + (size_t)b * 32, 32) != 0;
+            }
             for (int u = 0; u < 3; u++) {
                 uint8_t got[32];
-                if (u == 0)
-                    pearl_matrix_hash_from_tree_prefix(tree, more, bytes + extra, key,
-                                                       (const uint8_t *)nodes, chunks, got);
-                else {
-                    uint64_t off[4];
-                    for (int i = 0; i < 4; i++) off[i] = bytes + (uint64_t)i * 1024;
-                    fill(more + bytes, extra, 33 + u);
-                    pearl_matrix_hash_digest(tree, more, bytes + extra, key, off, 4, got, NULL);
-                }
+                fill(more + bytes, extra, 33 + u);
+                pearl_keyed_subtree_cv(key, chunks, more + bytes, 4, roots + (size_t)blocks * 32);
+                pearl_root_from_chunk_cvs(roots, blocks + 1, key, got);
                 pearl_keyed_digest_int8(more, bytes + extra, key, ref);
                 pre_bad += memcmp(got, ref, 32) != 0;
             }
-            printf("tree + 1 random row check: %s (first hash and 2 updates, %d wrong)\n",
-                   pre_bad ? "FAIL" : "PASS", pre_bad);
+            printf("block hashes + 1 random row check: %s (%d blocks and 3 roots, %d wrong)\n",
+                   pre_bad ? "FAIL" : "PASS", blocks, pre_bad);
             bad += pre_bad != 0;
+            free(roots);
             free(more);
         }
     }

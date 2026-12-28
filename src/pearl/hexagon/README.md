@@ -2,7 +2,7 @@
 
 Pearl mining on the compute DSP (cDSP) of Snapdragon phones. The DSP's HVX
 vector units generate the noise, pack the matrices, and run the GEMM and the
-milestone XOR. The host CPU keeps signal A and its hash, derives the seeds, and
+milestone XOR. The host CPU keeps signal A's hash, derives the seeds, and
 runs the BLAKE3 jackpot. Tested on a Snapdragon 480 (SM4350, Hexagon v66, 2 HVX
 contexts).
 
@@ -13,23 +13,28 @@ contexts).
 
 Signals are constant 64, as in the CPU and OpenCL backends: B^T is all 64, and
 signal A is 64 in the m scanned rows plus one random row m, which only the
-commitment and the proof cover (they span m + 1 rows). The kernel multiplies
-signed by signed either way, so its speed is the same as with zero-B. What it
-saves is around the kernel: the DSP adds 64 to the noise instead of reading
-signal A from memory, and with m = n it builds one hash tree per job instead of
-two. `CP_HEXAGON_ZERO_B=1` restores zero-B. Measured alternately at m = n =
+commitment and the proof cover (they span m + 1 rows). Neither matrix is stored:
+the host keeps the random row and the hash of every 64-row block, which is what a
+proof needs besides the few blocks its rows are in. So memory no longer depends
+on m (see [Memory](#memory)).
+
+The kernel multiplies signed by signed either way, so its speed is the same as
+with zero-B. What constant-64 saves is around the kernel: the DSP adds 64 to the
+noise instead of reading signal A from memory, and builds one hash tree per job
+instead of two. `CP_HEXAGON_ZERO_B=1` restores zero-B. Measured alternately at m = n =
 32768, two runs of two attempts each:
 
 | Signals | While scanning | Job setup |
 |---|---|---|
-| Constant 64 | 403.9-405.2 GMAC/s | ~0.15 s |
+| Constant 64 | 403.9-405.2 GMAC/s | ~0.12 s |
 | Zero-B | 401.7-402.0 GMAC/s | ~0.23 s |
 
 Constant-64 needs a `libpearlx_skel.so` with `set_signal_fill`. With an older one
 the miner prints a message and uses zero-B, so rebuild and ship the DSP library
 together with the miner.
 
-The job and scan costs below were measured with zero-B.
+The job, hash and scan costs in the rest of this section were measured with
+zero-B, which stores signal A and keeps a copy of its hash tree.
 
 The overall rate includes about 2 ms of host work per 10.95 s attempt, while
 the DSP is idle: the random row of signal A, its hash for the noise seed, and
@@ -118,10 +123,10 @@ backends' macro panels: by default 32 x 32 macros, so 4096 rows x 4096 columns
 
 | Step | Where | When |
 |---|---|---|
-| Hashes of the constant B^T and of signal A's constant rows under the job key: chunks and tree (`pearlx tree_cvs`); one tree when m = n | cDSP | once per job |
-| B noise seed from B^T's root, B permutation pairs; the roots, and a copy of signal A's tree | host | once per job |
+| Hashes of the constant B^T and of signal A's constant rows under the job key: chunks and tree (`pearlx tree_cvs`); one tree covers both (zero-B: two) | cDSP | once per job |
+| B noise seed from B^T's root, B permutation pairs; the roots, and the hash of every 64-row block (zero-B: a copy of signal A's tree) | host | once per job |
 | Noisy B (64 + noise) generated in packed layout (`pearlx set_b_gen`) | cDSP | once per job |
-| The random row m of signal A, its incremental hash, `a_noise_seed`, A permutation pairs | host | every attempt |
+| The random row m of signal A, A's root from the block hashes, `a_noise_seed`, A permutation pairs | host | every attempt |
 | Noisy A of a row panel (64 + noise) generated in packed layout | cDSP | per panel, before its first launch |
 | GEMM + milestone XOR of the panel against one block of columns | cDSP | per launch |
 | BLAKE3 jackpot over the launch's tile XORs | host, OpenMP | per launch |
@@ -151,14 +156,15 @@ of the next launch no longer depends on its thread scheduling, and the DSP is
 busy ~99.7% of the scan, against 98.9% with one call per launch.
 
 Every hit is recomputed on the host before it becomes a share. The host builds
-the tile's A rows from signal A and its B columns from the job seed, using its
+the tile's A rows and B columns from the seeds, using its
 own noise code (`cp_noise.c`). A wrong result from the DSP, in the kernel or in
 the noise it generated, can therefore never be submitted.
 
-Proofs use the host signal A (m + 1 rows) with an all-64 B^T, like the CPU
-backend. With zero-B, B^T is all zero, and the DSP reads each panel's signal rows
-in place from signal A, which lives in shared memory
-(`cp_worker_alloc_host_signal_a`).
+Proofs are built from a share witness (`cp_worker_fetch_share_witness`), as in the
+OpenCL backend: the block hashes of A and B^T, and the blocks holding the tile's
+rows, filled in when a share is found. With zero-B, proofs use the host signal A
+and an all-zero B^T, and the DSP reads each panel's signal rows in place from
+signal A, which lives in shared memory (`cp_worker_alloc_host_signal_a`).
 
 **Noise generation on the DSP** reproduces `cp_noise.c` bit for bit; `pearlx_test
 -G 1` checks every XOR word against host-generated matrices. For a noise row (a
@@ -192,18 +198,21 @@ about 4.5% over the plain GEMM.
 ## Memory
 
 All of it is phone RAM: the cDSP has no memory of its own, and its heap comes
-from system memory. Signal A and noisy B dominate; the rest depends only on the
+from system memory. Noisy B dominates; the rest depends only on the
 launch size. With r rows and c columns per launch (`--row-period-batch` x 128,
 `--batch-size` x 128) and k = 4096:
 
 | Buffer | Size | Default (m = n = 131072) | `--m 32768 --n 32768` | Held in | Kept |
 |---|---|---|---|---|---|
-| Signal A | m·k | 512 MiB | 128 MiB | rpcmem, shared by host and DSP | whole run |
-| Signal A's hash tree (every chunk value and complete parent) | ~m·k / 16 | 32 MiB | 8 MiB | host heap | whole run |
 | Noisy packed B | n·k | 512 MiB | 128 MiB | DSP heap | one job; freed before the next job's B |
 | Panel buffer: packed A of one row panel plus partial sums | (r/4 + 2) x 28 KiB | 28 MiB | 28 MiB | DSP heap | reused by every panel |
 | Tile-XOR records, 2 buffers | r·c in total | 16 MiB | 16 MiB | rpcmem, uncached | whole run |
-| **Total** | | **~1.07 GiB** | **~310 MiB** | | |
+| **Total** | | **~560 MiB** | **~175 MiB** | | |
+
+Zero-B adds signal A (m·k: 512 or 128 MiB, rpcmem shared by host and DSP) and a
+copy of its hash tree (~m·k / 16: 32 or 8 MiB, host heap), both for the whole run.
+On the phone, available memory fell by ~575 MB at the default size, against
+~1,117 MB when signal A was stored.
 
 The panel buffer holds, for each 4-row tile, 16 KiB of packed A and 12 KiB of
 partial sums. The kernel walks k in 4 blocks of 1024, the size of the B slice
@@ -212,15 +221,14 @@ accumulators (4 x 128, 2 KiB) are stored next to its A, one slot per DSP
 thread. Each record buffer has 256 bytes per 4 x 128 register tile.
 
 Job setup briefly needs another ~32 MiB at the default size, freed before the
-scan: the hash tree from the DSP (max(m, n)·k / 16, rpcmem), which holds
-B^T's tree and then signal A's. VTCM (128 KB per thread) is on-chip and
+scan: the hash tree from the DSP (max(m, n)·k / 16, rpcmem). VTCM (128 KB per thread) is on-chip and
 not counted.
 
 ## Files
 
 | Path | Contents |
 |---|---|
-| `cp_pearl_hexagon_worker.cpp` | Worker: job and attempt prep (seeds, signal A, its incremental hash), the launch pipeline, jackpot, hit recompute |
+| `cp_pearl_hexagon_worker.cpp` | Worker: job and attempt prep (seeds, signal A's hash), the launch pipeline, jackpot, hit recompute, share witness |
 | `cp_pearlx_client.c` | FastRPC client: loads `libcdsprpc.so` at run time and marshals the `pearlx` calls by hand. No Hexagon SDK headers are needed |
 | `dsp/inc/pearlx.idl` | DSP interface: `scan_run` (an attempt's launches, run by the DSP, with the control block), `set_b_gen` (noisy B generated on the DSP), `tree_cvs` (matrix hashes: the chunks and the tree above them; `chunk_cvs`, the chunks alone, is the fallback for an older library), `set_signal_fill` (constant-64 signals), `info`; `set_a_gen` and `gemm_xor` (one panel / one launch per call), `set_b`, `set_a` (pack host-built matrices) and `scan` (jackpot on the DSP) are used only by the self-test |
 | `dsp/src/pearlx_imp.c` | DSP side: noise generation, packing, VTCM, threads over both HVX contexts, the DSP jackpot |
@@ -279,14 +287,14 @@ environment is needed.
 
 ```sh
 cd /path/to/dir/with/libpearlx_skel.so                    # or: export ADSP_LIBRARY_PATH=<that dir>
-# the default 131072x131072 size needs ~1.07 GiB; --m 32768 --n 32768 needs ~310 MiB
+# the default 131072x131072 size needs ~560 MiB; --m 32768 --n 32768 needs ~175 MiB
 ./cppminer --backend hexagon --m 32768 --n 32768 --pool stratum+tcp://HOST:PORT --wallet prl1... --worker phone
 ./cppminer --backend hexagon --m 32768 --n 32768 --mock --mock-diff 40   # offline: first share + verify
 ```
 
 | Option | Hexagon meaning |
 |---|---|
-| `--m N --n N` | Matrix rows and columns (default 131072 each). Memory is about m·k + n·k bytes plus 50–80 MiB (see [Memory](#memory)): ~1.07 GiB at the default 131072; the measurements here use `--m 32768 --n 32768` (~310 MiB) |
+| `--m N --n N` | Matrix rows and columns (default 131072 each). Memory is about n·k bytes plus ~45 MiB, whatever m is (see [Memory](#memory)): ~560 MiB at the default 131072; the measurements here use `--m 32768 --n 32768` (~175 MiB) |
 | `--row-period-batch N` | 128-row macros per DSP launch (default 32 = 4096 rows). Rows set how far each VTCM slice of B and each FastRPC call are amortized. `pearlx_test` per call: 4096 rows 802 GOPS, 8192 rows 813, 16384 rows 818; each doubling also doubles the panel buffer and the record buffers (see [Memory](#memory)) |
 | `--batch-size N` / `--col-period-batch N` | 128-column macros per DSP launch (default 32 = 4096 columns). Columns barely matter: a full-width launch is only 0.3% faster than 4096 columns |
 | `--fused-jackpot` | Run the BLAKE3 jackpot on the DSP instead of the host: ~1% slower, almost no CPU (see above). Default off |

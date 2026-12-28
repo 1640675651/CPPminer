@@ -1072,6 +1072,10 @@ extern "C" int cp_worker_supports_share_witness(void)
     if(cp_worker_backend_id() == CP_BACKEND_WGPU && g_algo == 0)
         return 1;
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_supports_share_witness();
+#endif
     return 0;
 }
 
@@ -1109,10 +1113,6 @@ extern "C" int cp_worker_host_signal_rows(int m)
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_proof_rows(m);
 #endif
-#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
-    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
-        return cp_pearl_hexagon_worker_proof_rows(m);
-#endif
     return m;
 }
 
@@ -1134,10 +1134,6 @@ extern "C" int cp_worker_proof_bt_fill(void)
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_signal_bt_fill();
-#endif
-#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
-    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
-        return cp_pearl_hexagon_worker_signal_bt_fill();
 #endif
     return 0;
 }
@@ -1172,6 +1168,10 @@ extern "C" int cp_worker_fetch_share_witness(int t_rows, int t_cols, int tile_la
 #if defined(CP_ENABLE_WGPU) && CP_ENABLE_WGPU
     if(cp_worker_backend_id() == CP_BACKEND_WGPU && g_algo == 0)
         return cp_pearl_wgpu_worker_fetch_share_witness(t_rows, t_cols, tile_layout, out);
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_fetch_share_witness(t_rows, t_cols, tile_layout, out);
 #endif
     (void)t_rows;
     (void)t_cols;

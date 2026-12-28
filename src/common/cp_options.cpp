@@ -133,8 +133,8 @@ static void print_usage(void)
     printf("                     launches queued (default 4), CP_NPU_CACHE_DIR = compiled-graph cache\n");
 #endif
 #if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
-    printf("  hexagon (pearl): Snapdragon cDSP HVX, 4x64 hash tiles; needs about m*k + n*k\n");
-    printf("                     bytes (1 GiB at the default size; smaller --m/--n on phones);\n");
+    printf("  hexagon (pearl): Snapdragon cDSP HVX, 4x64 hash tiles; needs about n*k bytes\n");
+    printf("                     (0.5 GiB at the default size; a smaller --n on phones);\n");
     printf("                     DSP launch = --row-period-batch x --batch-size 128x128 macro\n");
     printf("                     blocks (default %d x %d); --fused-jackpot runs the jackpot on\n",
            CP_HEXAGON_LAUNCH_MACROS_DEFAULT, CP_HEXAGON_LAUNCH_MACROS_DEFAULT);

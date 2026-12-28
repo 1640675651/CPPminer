@@ -1283,40 +1283,26 @@ int pearl_matrix_hash_from_tree(PearlMatrixHash* h, const int8_t* mat, size_t ra
     return 0;
 }
 
-int pearl_matrix_hash_from_tree_prefix(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
-                                       const uint8_t key[32], const uint8_t* tree,
-                                       size_t tree_chunks, uint8_t out[32])
+int pearl_keyed_subtree_cv(const uint8_t key[32], uint64_t first_chunk, const int8_t* data,
+                           int chunks, uint8_t out[32])
 {
-    const size_t n = padded_chunk_len(raw_len) / B3_CHUNK;
-    if(!h || !mat || !tree || n <= 1 || tree_chunks <= 1 || tree_chunks > n) return -1;
-    if(tree_chunks == n) return pearl_matrix_hash_from_tree(h, mat, raw_len, key, tree, out);
-    const size_t tail = n - tree_chunks;
-    uint64_t* dirty = (uint64_t*)malloc(tail * sizeof(uint64_t));
-    if(!dirty) return -1;
-    for(size_t i = 0; i < tail; i++) dirty[i] = (uint64_t)(tree_chunks + i) * B3_CHUNK;
-    pearl_mh_release(h);
-    memcpy(h->key, key, 32);
-    load_key_words(key, h->key_words);
-    h->data = mat;
-    h->raw_len = raw_len;
-    h->num_chunks = n;
-    int rc = pearl_mh_alloc_levels(h);
-    if(rc == 0){
-        /* Every complete node is either inside the prefix (copied) or an ancestor of a tail
-         * chunk (hashed by the update). */
-        const int top = pearl_mh_top_level(tree_chunks);
-        for(int j = 0; j <= top; j++)
-            memcpy(h->level[j], tree + pearl_matrix_tree_level_offset(tree_chunks, j) * BLAKE3_OUT_LEN,
-                   (tree_chunks >> j) * BLAKE3_OUT_LEN);
-        rc = pearl_mh_update(h, (const uint8_t*)mat, dirty, tail, NULL);
-    }
-    free(dirty);
-    if(rc != 0){
-        pearl_mh_release(h);
-        return -1;
-    }
-    h->valid = 1;
-    pearl_mh_root(h, out);
+    if(!data || chunks <= 0 || (chunks & (chunks - 1)) || first_chunk % (uint64_t)chunks) return -1;
+    uint8_t* cv = (uint8_t*)malloc((size_t)chunks * BLAKE3_OUT_LEN);
+    if(!cv) return -1;
+    uint32_t key_words[8];
+    load_key_words(key, key_words);
+    for(int i = 0; i < chunks; i++)
+        pearl_keyed_chunk_cv_cpu(key, first_chunk + (uint64_t)i,
+                                 (const uint8_t*)data + (size_t)i * B3_CHUNK, B3_CHUNK,
+                                 cv + (size_t)i * BLAKE3_OUT_LEN);
+    for(int len = chunks / 2; len > 0; len /= 2)
+        for(int i = 0; i < len; i++){
+            pearl_output_t o = pearl_parent_output(cv + (size_t)i * 2 * BLAKE3_OUT_LEN, key_words,
+                                                   KEYED_HASH);
+            pearl_output_chaining_value(&o, cv + (size_t)i * BLAKE3_OUT_LEN);
+        }
+    memcpy(out, cv, BLAKE3_OUT_LEN);
+    free(cv);
     return 0;
 }
 

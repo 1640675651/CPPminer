@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cp_share_witness.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -18,9 +20,12 @@ int cp_pearl_hexagon_worker_list_devices(void);
 /* Rows of the committed signal A for an m-row scan: m + 1 with constant-64 signals (the random
  * row is not scanned), else m. Known once the worker is initialized. */
 int cp_pearl_hexagon_worker_proof_rows(int m);
-/* Value of every signal B^T byte (never materialized): 64 with constant-64 signals, else 0. */
-int cp_pearl_hexagon_worker_signal_bt_fill(void);
-/* Host signal A in memory shared with the DSP (zero-filled), which with zero-B reads each
+/* Non-zero with constant-64 signals: signal A is not stored, and a hit is proven from
+ * fetch_share_witness (call it before the next attempt; cp_share_witness_free). */
+int cp_pearl_hexagon_worker_supports_share_witness(void);
+int cp_pearl_hexagon_worker_fetch_share_witness(int t_rows, int t_cols, int tile_layout,
+                                                CpShareWitness **out);
+/* Zero-B: host signal A in memory shared with the DSP (zero-filled), which reads each
  * panel's signal rows in place to generate noisy A. Needs the worker initialized. */
 int8_t *cp_pearl_hexagon_worker_alloc_signal_a(size_t bytes);
 void cp_pearl_hexagon_worker_free_signal_a(int8_t *p);

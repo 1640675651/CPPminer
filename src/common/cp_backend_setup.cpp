@@ -515,7 +515,8 @@ void cp_print_pearl_mode(const CpOptions* o)
 #endif
     printf("[mode] hash_tiles=%dx%d (%d total)\n",
            row_parts, col_parts, row_parts * col_parts);
-    {
+    /* Hexagon picks its signals when it opens the DSP library, and reports them then. */
+    if(cp_worker_backend_id() != CP_BACKEND_HEXAGON){
         const double a_mib = cp_worker_supports_share_witness()
                 ? 0.0 : (double)g_m_active * K_DIM / (1024.0 * 1024.0);
         const double bt_mib = cp_worker_needs_host_bt()
