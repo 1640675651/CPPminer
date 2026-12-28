@@ -1003,11 +1003,13 @@ inline void x2_macro_tile(int mb, int macro_rows, int macro_cols, int *im, int *
 #define X2_P(M, h) M(h, 0, 0, s0) M(h, 1, 0, s1) M(h, 2, 0, s2) M(h, 3, 0, s3)
 #endif
 
-#define X2_DECL_SUM(h, n, s, c) int4 l##h##n = 0, u##h##n = 0;
+/* l: running sum of the whole packed words, mod 2^32; u: running sum of their high halves.
+ * The low halves on their own are l - (u << 16), needed only at a checkpoint. */
+#define X2_DECL_SUM(h, n, s, c) uint4 l##h##n = 0; int4 u##h##n = 0;
 #define X2_SUMS(h) X2_P(X2_DECL_SUM, h)
 #define X2_DECL_ACC(h, n, s, c) int4 p##h##n = 0x8000;
 #define X2_ACCS(h) X2_P(X2_DECL_ACC, h)
-#define X2_SPLIT1(h, n, s, c) l##h##n += p##h##n & 0xffff; u##h##n += p##h##n >> 16;
+#define X2_SPLIT1(h, n, s, c) l##h##n += as_uint4(p##h##n); u##h##n += p##h##n >> 16;
 #define X2_SPLIT(h) X2_P(X2_SPLIT1, h)
 #define X2_MAC(h, n, s, c) p##h##n = mad24(v##h, (int4)(w##s.c), p##h##n);
 #define X2_ROW(h) X2_P(X2_MAC, h)
@@ -1035,8 +1037,14 @@ inline void x2_macro_tile(int mb, int macro_rows, int macro_cols, int *im, int *
     }
 #define X2_CORR_A(h) const int4 ra##h = a_corr[ca + h];
 #define X2_CORR_B(s) const int4 be##s = b_corr[cb + 2 * s], bd##s = b_corr[cb + 2 * s + 1];
-#define X2_FIX1(h, n, s, c) l##h##n += ra##h + (int4)(be##s.c); u##h##n += ra##h + (int4)(bd##s.c); \
-                            t ^= l##h##n ^ u##h##n;
+/* u gets its 64s back, and l the same amount << 16 so that l - (u << 16) stays the low sum */
+#define X2_FIX1(h, n, s, c)                                                      \
+    {                                                                            \
+        const int4 fu = ra##h + (int4)(bd##s.c);                                 \
+        u##h##n += fu;                                                           \
+        l##h##n += as_uint4(ra##h + (int4)(be##s.c)) + (as_uint4(fu) << 16);     \
+        t ^= (l##h##n - (as_uint4(u##h##n) << 16)) ^ as_uint4(u##h##n);          \
+    }
 #define X2_FIX(h) X2_P(X2_FIX1, h)
 
 #ifdef CASE32_REQD_WG
@@ -1080,7 +1088,7 @@ __kernel void case33_macro_gemm_xor(X2_MAT a_mat, X2_MAT b_mat, __global uint *t
             X2_KGROUP(1)
             X2_R(X2_SPLIT)
         }
-        int4 t = 0;
+        uint4 t = 0;
         {
             X2_R(X2_CORR_A)
             X2_S(X2_CORR_B)
@@ -1088,7 +1096,7 @@ __kernel void case33_macro_gemm_xor(X2_MAT a_mat, X2_MAT b_mat, __global uint *t
         }
         ca += X2_STRIDE_A;
         cb += X2_STRIDE_B;
-        const uint x = as_uint(t.s0 ^ t.s1 ^ t.s2 ^ t.s3);
+        const uint x = t.s0 ^ t.s1 ^ t.s2 ^ t.s3;
         if (fuse_jackpot) {
             const uint y = (kb + PP_JACKPOT_WORDS < num_milestones) ? pp_rotl32(x, PP_LROT) : x;
             __global uint *m = mw + (size_t)(kb % PP_JACKPOT_WORDS) * (size_t)stride;
