@@ -1,5 +1,5 @@
 // Packing, dispatch and threading for the B200 FP8 matmul. Baseline C++ only: the AVX
-// kernels live in b200_kernel_avx2.cpp and are entered after a CPUID check.
+// kernels live in b200_kernel_avx2.cpp and are entered after a CPUID check (x86-64 only).
 #include "b200_gemm.hpp"
 
 #include "b200_core.hpp"
@@ -9,10 +9,12 @@
 #include <utility>
 #include <vector>
 
+#if FP8_X86_64
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
 #include <cpuid.h>
+#endif
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -33,6 +35,7 @@ constexpr int kUnitRows = 16;
 constexpr size_t kMinBatchRows = 256;
 constexpr size_t kMaxPanelBytes = size_t(64) << 20;
 
+#if FP8_X86_64
 void cpuid(unsigned leaf, unsigned subleaf, unsigned regs[4]) {
 #if defined(_MSC_VER)
     int out[4];
@@ -42,6 +45,7 @@ void cpuid(unsigned leaf, unsigned subleaf, unsigned regs[4]) {
     __cpuid_count(leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
 #endif
 }
+#endif // FP8_X86_64
 
 struct CpuFeatures {
     bool avx2 = false;
@@ -50,6 +54,7 @@ struct CpuFeatures {
 
 CpuFeatures detect_cpu() {
     CpuFeatures f;
+#if FP8_X86_64
     unsigned r[4];
     cpuid(0, 0, r);
     const unsigned max_leaf = r[0];
@@ -78,6 +83,7 @@ CpuFeatures detect_cpu() {
     }
     f.avx2 = avx2 && bmi1 && bmi2 && lzcnt && fma && popcnt;
     f.avxvnni = f.avx2 && avxvnni;
+#endif
     return f;
 }
 

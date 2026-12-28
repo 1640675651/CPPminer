@@ -11,6 +11,8 @@
 // Cells that failed the test are then redone exactly in integer arithmetic.
 #include "b200_core.hpp"
 
+#if FP8_X86_64
+
 #include <cstring>
 #include <immintrin.h>
 
@@ -179,3 +181,13 @@ FP8_INLINE int64_t fix_cell_wide(double c, unsigned xs, const __m256i* av, const
 #undef FP8_DP
 
 } // namespace fp8::detail
+
+#else // !FP8_X86_64
+
+// Never entered: isa_available() offers only the scalar path on other CPUs.
+namespace fp8::detail {
+void run_unit_avx2(UnitArgs&) {}
+void run_unit_avxvnni(UnitArgs&) {}
+} // namespace fp8::detail
+
+#endif

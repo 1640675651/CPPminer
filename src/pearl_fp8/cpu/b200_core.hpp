@@ -15,6 +15,13 @@
 // drops magnitude bits below 2^tau and RZ24 keeps the top 24 bits (FP32, toward zero).
 #pragma once
 
+// The SIMD kernels need 64-bit x86; every other CPU (ARM) runs the scalar path.
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#define FP8_X86_64 1
+#else
+#define FP8_X86_64 0
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>
