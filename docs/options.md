@@ -101,6 +101,8 @@ Set the device with `--devices` and the matrix dimensions with `--m` and `--n`. 
 
 **Defaults per GPU.** Tile, macro block, launch batch, dot order, no-dot loop, mad24 packing and double buffering come from one table with a row per GPU family, in `src/opencl/ocl_device_profile.cpp`. A flag always wins over the table. At start-up the miner prints the detected device profile and, for every setting, its value and where it came from: `profile` (the table), a flag, or a `CP_OCL_*` variable. To support a new GPU family, add its detection and a row there.
 
+The miner reads its OpenCL programs from the `kernels` folder next to the executable. `CP_OCL_KERNEL_DIR` names another folder, for example in an Android app, which cannot have one there.
+
 `--ocl-tile` sets the GEMM register tile. Jackpot XOR, hashrate counting, and proof layout use the corresponding semantic hash tile. `--ocl-macro` sets the WG macro block (work-group covers one macro); it is independent of the register tile. Examples: `--ocl-tile 4x8 --ocl-macro 64x64` or `--ocl-tile 4x8/64x64`. `--ocl-issue` / `--ocl-dot` / `--ocl-cpm-type` select the nest ([`docs/opencl_issue_shape.md`](opencl_issue_shape.md)). Default **auto** picks the best available accelerated dot, then float **B-scalar broadcast** fallback.
 
 The GEMM flags above are for Pearl. Quantus on OpenCL picks its kernel variant per device at start-up, and environment variables override the choice ([`docs/quantus_opencl.md`](quantus_opencl.md)).

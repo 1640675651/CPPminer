@@ -139,6 +139,10 @@ uint64_t pearl_seed_to_u64(const uint8_t *seed, int seed_len) {
 } // namespace
 
 std::string cp_ocl_kernel_dir() {
+    /* An Android app cannot have a folder next to its executable. */
+    if (const char *d = std::getenv("CP_OCL_KERNEL_DIR"); d && d[0]) {
+        return d;
+    }
     const std::string base = directory_of_exe();
 #ifdef _WIN32
     return base + "\\kernels";

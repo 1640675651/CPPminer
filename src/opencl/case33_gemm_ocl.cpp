@@ -13,55 +13,16 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <limits.h>
-#include <unistd.h>
-#endif
-
 #ifndef CL_KERNEL_SPILL_MEM_SIZE_INTEL
 #define CL_KERNEL_SPILL_MEM_SIZE_INTEL 0x4109
 #endif
 
-namespace {
-
-std::string directory_of_exe() {
-#ifdef _WIN32
-    char path[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
-        return ".";
-    }
-    std::string s(path, path + n);
-    const size_t slash = s.find_last_of("\\/");
-    return slash == std::string::npos ? "." : s.substr(0, slash);
-#else
-    char path[PATH_MAX];
-    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (n <= 0) {
-        return ".";
-    }
-    path[n] = '\0';
-    std::string s(path);
-    const size_t slash = s.find_last_of('/');
-    return slash == std::string::npos ? "." : s.substr(0, slash);
-#endif
-}
-
-} // namespace
-
 std::string cp_ocl_resolve_kernel_path() {
-    const std::string base = directory_of_exe();
 #ifdef _WIN32
-    const std::string rel = base + "\\kernels\\case33_gemm_xor.cl";
+    return cp_ocl_kernel_dir() + "\\case33_gemm_xor.cl";
 #else
-    const std::string rel = base + "/kernels/case33_gemm_xor.cl";
+    return cp_ocl_kernel_dir() + "/case33_gemm_xor.cl";
 #endif
-    return rel;
 }
 
 namespace {

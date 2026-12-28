@@ -1,5 +1,6 @@
 #include "cp_qpow_opencl_worker.h"
 
+#include "case33_ocl_prep.hpp"
 #include "cp_job_ctrl.h"
 #include "cp_pool.h"
 #include "opencl_context.hpp"
@@ -13,16 +14,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <limits.h>
-#include <unistd.h>
-#endif
 
 /* Host side of kernels/qpow_mining.cl. A launch covers consecutive positions t of one nonce
  * line (qpow/nonce_line.hpp): the host folds the midstate, the line base, the first linear layer
@@ -64,33 +55,12 @@ bool is_gfx10()
     return g_ctx.device_name.compare(0, 5, "gfx10") == 0;
 }
 
-std::string directory_of_exe()
-{
-#ifdef _WIN32
-    char path[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
-    if(n == 0 || n >= MAX_PATH) return ".";
-    std::string s(path, path + n);
-    size_t slash = s.find_last_of("\\/");
-    return slash == std::string::npos ? "." : s.substr(0, slash);
-#else
-    char path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if(n <= 0) return ".";
-    path[n] = '\0';
-    std::string s(path);
-    size_t slash = s.find_last_of('/');
-    return slash == std::string::npos ? "." : s.substr(0, slash);
-#endif
-}
-
 std::string resolve_qpow_kernel_path()
 {
-    const std::string base = directory_of_exe();
 #ifdef _WIN32
-    return base + "\\kernels\\qpow_mining.cl";
+    return cp_ocl_kernel_dir() + "\\qpow_mining.cl";
 #else
-    return base + "/kernels/qpow_mining.cl";
+    return cp_ocl_kernel_dir() + "/qpow_mining.cl";
 #endif
 }
 
