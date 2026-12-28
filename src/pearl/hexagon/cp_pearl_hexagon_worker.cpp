@@ -30,13 +30,16 @@
 #endif
 
 /*
- * Hexagon cDSP worker (zero-B, like the CPU worker). The DSP generates and packs all the
- * noise; the host keeps signal A (shared with the DSP), its hash, the seeds and the jackpot.
- *   job:     noisy B (signal B = 0) generated packed in DSP memory (pearlx set_b_gen).
+ * Hexagon cDSP worker. The DSP generates and packs all the noise; the host keeps signal A, its
+ * hash, the seeds and the jackpot. Signals are constant 64, as in the CPU worker: B^T is all 64,
+ * and A is 64 in the m scanned rows plus one random row m that only the commitment covers.
+ * CP_HEXAGON_ZERO_B=1 (or a DSP library without set_signal_fill): zero B^T, and A zero except
+ * the random rows written so far, which the DSP reads from shared memory.
+ *   job:     noisy B generated packed in DSP memory (pearlx set_b_gen).
  *   attempt: one random row of signal A on the host -> a_noise_seed and permutation pairs;
  *            then the matrix is scanned in launches of row_macros x col_macros 128x128
  *            macro blocks. The DSP runs the launches itself (scan_run): it generates and
- *            packs each row panel of noisy A from the panel's signal rows, then runs it
+ *            packs each row panel of noisy A, then runs it
  *            against one block of columns per launch. The mining thread follows through a
  *            shared control block, running the BLAKE3 jackpot over each finished launch,
  *            and stops the DSP on a hit or a new job.
@@ -141,6 +144,15 @@ const bool g_rowpoke = [] {
     return !(v && v[0] == '0');
 }();
 
+/* Constant-64 signals (default), decided at init: see the top of the file. */
+bool g_const64 = false;
+/* The signal A buffer whose first g_filled_m rows hold 64. */
+const int8_t* g_filled_a = nullptr;
+int g_filled_m = 0;
+
+/* Rows of the committed signal A for an m-row scan. */
+int signal_rows(int m) { return g_const64 ? m + 1 : m; }
+
 struct JobCache {
     uint8_t job_key[32]{};
     int m = 0;
@@ -154,7 +166,8 @@ struct JobCache {
 /* Launch s writes its records to slot s % kRecSlots; it starts once the host has checked
  * launch s - kRecSlots, so the host has one launch of slack. */
 constexpr int kRecSlots = 2;
-/* Signal A per scan_run call: the call maps its rows of A into the DSP. */
+/* Zero-B: signal A per scan_run call, which maps its rows of A into the DSP. Constant-64 passes
+ * no signal, so one call covers the attempt. */
 constexpr size_t kSegmentBytes = (size_t)128 << 20;
 
 /* Launch records and scan_run's control block (rpcmem, uncached, shared with the DSP). */
@@ -245,13 +258,13 @@ const bool g_host_tree = [] {
     return v && *v && strcmp(v, "0") != 0;
 }();
 
-/* Keyed matrix hash on the DSP: the chunk hashes and every level of the tree above them;
- * the host merges the subtree tops into the root of data (NULL: all zeros), and copies the
- * tree into cache when given (for incremental updates). tree: tree_bytes(bytes) of rpcmem.
- * If the DSP library has no tree_cvs (an older skel), the host builds the tree from the
- * chunk hashes. */
-int dsp_matrix_hash(const int8_t* data, size_t bytes, const uint8_t key[32], uint8_t* tree,
-                    PearlMatrixHash* cache, uint8_t root[32], double* dsp_sec)
+/* Keyed matrix hashes on the DSP: the chunk hashes and every level of the tree above them, for
+ * bytes of data (NULL: the constant signal) into tree, tree_bytes(bytes) of rpcmem. If the
+ * DSP library has no tree_cvs (an older skel), only the chunk hashes. dsp_root then finishes
+ * the hash on the host. */
+enum { kDspTreeFailed = -1, kDspTree = 0, kDspChunks = 1 };
+int dsp_tree(const int8_t* data, size_t bytes, const uint8_t key[32], uint8_t* tree,
+             double* dsp_sec)
 {
     uint32_t key8[8];
     memcpy(key8, key, 32);
@@ -261,24 +274,58 @@ int dsp_matrix_hash(const int8_t* data, size_t bytes, const uint8_t key[32], uin
         if(cp_pearlx_tree_cvs(g_px, data, bytes, key8, (uint32_t*)tree, tree_bytes(bytes) / 4,
                               &us) == 0){
             *dsp_sec += us / 1e6;
-            return pearl_matrix_hash_from_tree(cache, data, bytes, key, tree, root);
+            return kDspTree;
         }
         fprintf(stderr, "[hexagon] pearlx tree_cvs failed (older libpearlx_skel.so?); "
                         "building the hash trees on the host\n");
         tree_ok = false;
     }
     if(cp_pearlx_chunk_cvs(g_px, data, bytes, key8, (uint32_t*)tree, &us) != 0)
-        return -1;
+        return kDspTreeFailed;
     *dsp_sec += us / 1e6;
+    return kDspChunks;
+}
+
+/* The root of raw_len bytes of data from dsp_tree's result (kind) over the first dsp_bytes of
+ * them; the host hashes the rest (constant-64: signal A's random row). data may be NULL if
+ * dsp_bytes is all of it. cache, when given, takes a copy of the tree for incremental updates.
+ * tree must have room for raw_len / 1024 chunk hashes. */
+int dsp_root(int kind, const int8_t* data, size_t raw_len, size_t dsp_bytes,
+             const uint8_t key[32], uint8_t* tree, PearlMatrixHash* cache, uint8_t root[32])
+{
+    if(kind == kDspTreeFailed) return -1;
+    const bool whole = raw_len == dsp_bytes;
+    if(kind == kDspTree)
+        return whole ? pearl_matrix_hash_from_tree(cache, data, raw_len, key, tree, root)
+                     : pearl_matrix_hash_from_tree_prefix(cache, data, raw_len, key, tree,
+                                                          dsp_bytes / 1024, root);
     PearlMatrixHash* h = cache ? cache : pearl_matrix_hash_create();
-    const int rc = h ? pearl_matrix_hash_from_cvs(h, data, bytes, key, tree, root) : -1;
+    std::vector<uint64_t> rest;
+    for(size_t off = dsp_bytes; off < raw_len; off += 1024) rest.push_back(off);
+    memset(tree + dsp_bytes / 1024 * 32, 0, rest.size() * 32);
+    int rc = h ? pearl_matrix_hash_from_cvs(h, data, raw_len, key, tree, root) : -1;
+    if(rc == 0 && !whole)
+        rc = pearl_matrix_hash_digest(h, data, raw_len, key, rest.data(), rest.size(), root,
+                                      nullptr);
     if(!cache) pearl_matrix_hash_free(h);
     return rc;
 }
 
-/* The job's B (signal B = 0): its noise seed from the hash of the zero B^T, then noisy B
+/* Constant-64: rows 0..m-1 of signal A are 64 and never change; written when the buffer or m
+ * is new (the hash tree is then stale). */
+void fill_signal_a(int8_t* a_sig, int m)
+{
+    if(!g_const64 || (g_filled_a == a_sig && g_filled_m == m)) return;
+    memset(a_sig, 64, (size_t)m * K_DIM);
+    pearl_matrix_hash_invalidate(g_ahash);
+    g_filled_a = a_sig;
+    g_filled_m = m;
+}
+
+/* The job's B: its noise seed from the hash of the constant B^T, then noisy B
  * generated and packed in DSP memory. Then signal A's hash tree under the new job key, so
- * that the job's first attempt rehashes only what it changes. Both hashes run on the DSP,
+ * that the job's first attempt rehashes only what it changes (constant-64 with m = n: the same
+ * tree as B^T's plus the random row, so the DSP builds it once). Both hashes run on the DSP,
  * chunks and tree; the host only finishes each root and keeps a copy of A's tree. */
 int prepare_job(const uint8_t job_key[32], int m, int n)
 {
@@ -293,19 +340,28 @@ int prepare_job(const uint8_t job_key[32], int m, int n)
     g_job.m = m;
     g_job.n = n;
     const size_t b_bytes = (size_t)n * K_DIM, a_bytes = (size_t)m * K_DIM;
-    uint8_t* cvs = (uint8_t*)cp_pearlx_alloc(g_px, tree_bytes(b_bytes > a_bytes ? b_bytes : a_bytes));
+    const size_t a_raw = (size_t)signal_rows(m) * K_DIM;
+    uint8_t* cvs = (uint8_t*)cp_pearlx_alloc(g_px, tree_bytes(std::max(b_bytes, a_raw)));
     double hash_dsp_sec = 0.0;
+    auto host_b_seed = [&](uint8_t out[32]) {
+        if(g_const64)
+            pearl_b_noise_seed_from_const_bt(job_key, 64, n, K_DIM, g_job.salted, out);
+        else
+            pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_job.salted, out);
+    };
 
     uint8_t root_b[32];
-    if(cvs && dsp_matrix_hash(NULL, b_bytes, job_key, cvs, nullptr, root_b, &hash_dsp_sec) == 0){
+    int kind = cvs ? dsp_tree(NULL, b_bytes, job_key, cvs, &hash_dsp_sec) : kDspTreeFailed;
+    if(dsp_root(kind, NULL, b_bytes, b_bytes, job_key, cvs, nullptr, root_b) == 0){
         pearl_b_noise_seed_from_root(job_key, root_b, n, g_job.salted, g_job.b_noise_seed);
     } else {
-        fprintf(stderr, "[hexagon] DSP hash of the zero B failed; hashing it on the host\n");
-        pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_job.salted, g_job.b_noise_seed);
+        fprintf(stderr, "[hexagon] DSP hash of the constant B failed; hashing it on the host\n");
+        kind = kDspTreeFailed;
+        host_b_seed(g_job.b_noise_seed);
     }
     if(g_hash_check){
         uint8_t ref[32];
-        pearl_b_noise_seed_from_bt(job_key, NULL, n, K_DIM, g_job.salted, ref);
+        host_b_seed(ref);
         const bool same = memcmp(ref, g_job.b_noise_seed, 32) == 0;
         printf("[hexagon] hash check: B noise seed from the DSP %s the host's\n",
                same ? "matches" : "DIFFERS FROM");
@@ -333,12 +389,14 @@ int prepare_job(const uint8_t job_key[32], int m, int n)
         const double ta0 = cp_now_sec();
         if(!g_ahash) g_ahash = pearl_matrix_hash_create();
         uint8_t root_a[32];
-        if(g_ahash &&
-           dsp_matrix_hash(h_Ap_global, a_bytes, job_key, cvs, g_ahash, root_a,
-                           &hash_dsp_sec) == 0){
+        fill_signal_a(h_Ap_global, m);
+        if(!(g_const64 && m == n && kind != kDspTreeFailed))
+            kind = dsp_tree(g_const64 ? NULL : h_Ap_global, a_bytes, job_key, cvs, &hash_dsp_sec);
+        if(g_ahash && dsp_root(kind, h_Ap_global, a_raw, a_bytes, job_key, cvs, g_ahash,
+                               root_a) == 0){
             if(g_hash_check){
                 uint8_t ref[32];
-                pearl_keyed_digest_int8(h_Ap_global, a_bytes, job_key, ref);
+                pearl_keyed_digest_int8(h_Ap_global, a_raw, job_key, ref);
                 printf("[hexagon] hash check: signal A tree from the DSP %s the host's hash\n",
                        memcmp(ref, root_a, 32) == 0 ? "matches" : "DIFFERS FROM");
                 if(memcmp(ref, root_a, 32) != 0) pearl_matrix_hash_invalidate(g_ahash);
@@ -430,13 +488,14 @@ int verify_hit(const Hit& hit, const int8_t* a_sig, const uint8_t a_seed[32],
 {
     std::vector<int8_t> bcol((size_t)kTileCols * K_DIM), el((size_t)R_RANK), nr((size_t)K_DIM);
     std::vector<int8_t> arow((size_t)kTileRows * K_DIM);
+    const std::vector<int8_t> bsig((size_t)K_DIM, (int8_t)(g_const64 ? 64 : 0));
     for(int i = 0; i < kTileRows; i++)
         pearl_fuse_noise_row_a_buf(hit.t_rows + i, K_DIM, R_RANK, a_seed, pairs_a,
                                    a_sig + (size_t)(hit.t_rows + i) * K_DIM,
                                    arow.data() + (size_t)i * K_DIM, el.data(), nr.data());
     for(int j = 0; j < kTileCols; j++)
         pearl_fuse_noise_row_b_buf(hit.t_cols + j, K_DIM, R_RANK, g_job.b_noise_seed,
-                                   g_job.pairs_b.data(), NULL, bcol.data() + (size_t)j * K_DIM,
+                                   g_job.pairs_b.data(), bsig.data(), bcol.data() + (size_t)j * K_DIM,
                                    el.data(), nr.data());
     uint32_t ref[kMilestones] = {};
     for(int i = 0; i < kTileRows; i++){
@@ -463,16 +522,28 @@ int verify_hit(const Hit& hit, const int8_t* a_sig, const uint8_t a_seed[32],
 
 extern "C" int8_t* cp_pearl_hexagon_worker_alloc_signal_a(size_t bytes)
 {
-    /* Shared with the DSP: set_a_gen reads each panel's signal rows in place. */
+    /* Shared with the DSP: with zero-B, scan_run reads each panel's signal rows in place. */
     if(!g_px) return nullptr;
     int8_t* p = (int8_t*)cp_pearlx_alloc(g_px, bytes);
     if(p) memset(p, 0, bytes);
+    g_filled_a = nullptr;
     return p;
 }
 
 extern "C" void cp_pearl_hexagon_worker_free_signal_a(int8_t* p)
 {
+    if(p == g_filled_a) g_filled_a = nullptr;
     if(p && g_px) cp_pearlx_free(g_px, p);
+}
+
+extern "C" int cp_pearl_hexagon_worker_proof_rows(int m)
+{
+    return signal_rows(m);
+}
+
+extern "C" int cp_pearl_hexagon_worker_signal_bt_fill(void)
+{
+    return g_const64 ? 64 : 0;
 }
 
 extern "C" void cp_pearl_hexagon_worker_set_launch(int row_macros, int col_macros)
@@ -496,6 +567,16 @@ extern "C" void cp_pearl_hexagon_worker_init(void)
     if(g_px) return;
     g_px = cp_pearlx_open();
     if(!g_px) return;
+    const char* zero_b = getenv("CP_HEXAGON_ZERO_B");
+    g_const64 = !(zero_b && zero_b[0] == '1');
+    if(g_const64){
+        const int err = cp_pearlx_set_signal_fill(g_px, 64);
+        if(err){
+            fprintf(stderr, "[hexagon] pearlx set_signal_fill failed (0x%x): libpearlx_skel.so is "
+                            "older than this miner; using zero-B signals\n", err);
+            g_const64 = false;
+        }
+    }
     g_dsp = new DspThread();
     g_dsp->start([] {});   /* runs the thread's setup (priority) before we report it */
     g_dsp->wait();
@@ -503,7 +584,8 @@ extern "C" void cp_pearl_hexagon_worker_init(void)
     cp_pearlx_info(g_px, &hvx, &vote_err, &mhz, &vtcm_kb);
     printf("[hexagon] cDSP: %d HVX contexts, %d MHz, VTCM %d KB, max-clock vote %s\n", hvx, mhz,
            vtcm_kb, vote_err ? "FAILED" : "ok");
-    printf("[hexagon] fused HVX GEMM + XOR (4x64 hash tiles, zero-B), %s\n",
+    printf("[hexagon] fused HVX GEMM + XOR (4x64 hash tiles, %s), %s\n",
+           g_const64 ? "constant-64 signals" : "zero-B",
            g_fused_jackpot ? "BLAKE3 jackpot on the DSP (--fused-jackpot)"
                            : "host BLAKE3 jackpot");
     if(g_dsp->prio_ok_)
@@ -587,7 +669,8 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
     }
 
     /* Signal A: one random row per attempt (CSPRNG seed), as the CPU and GPU backends do,
-     * then the attempt's noise seed. CP_HEXAGON_PREP_ROWPOKE=0: one random value per
+     * then the attempt's noise seed. Constant-64: always row m, past the scanned rows.
+     * CP_HEXAGON_PREP_ROWPOKE=0 (zero-B only): one random value per
      * column instead (~K_DIM chunks to rehash instead of K_DIM / 1024). */
     uint8_t a_rng[32];
     if(cp_random_bytes(a_rng, sizeof(a_rng)) != 0){
@@ -595,10 +678,13 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
         return -2;
     }
     std::vector<uint64_t> changed;
-    if(g_rowpoke){
+    if(g_const64 || g_rowpoke){
         int row = -1;
-        if(pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), m, K_DIM, h_A_sig, &row) != 0)
+        fill_signal_a(h_A_sig, m);
+        if(pearl_fill_random_a_row(a_rng, (int)sizeof(a_rng), g_const64 ? 1 : m, K_DIM,
+                                   g_const64 ? h_A_sig + (size_t)m * K_DIM : h_A_sig, &row) != 0)
             return -1;
+        if(g_const64) row = m;
         const uint64_t base = (uint64_t)row * K_DIM;
         for(uint64_t off = 0; off < (uint64_t)K_DIM; off += 1024)
             changed.push_back(base + off);
@@ -612,20 +698,21 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
     /* hash_a over all of signal A, but only the chunks this attempt wrote (and their tree
      * ancestors) are hashed again; the first attempt of a job hashes everything. */
     const double t_hash = cp_now_sec();
+    const int a_rows = signal_rows(m);
     uint8_t hash_a[32];
     size_t rehashed = 0;
     if(!g_ahash) g_ahash = pearl_matrix_hash_create();
-    if(pearl_matrix_hash_digest(g_ahash, h_A_sig, (size_t)m * K_DIM, job_key, changed.data(),
+    if(pearl_matrix_hash_digest(g_ahash, h_A_sig, (size_t)a_rows * K_DIM, job_key, changed.data(),
                                 changed.size(), hash_a, &rehashed) != 0){
         fprintf(stderr, "[hexagon] incremental hash of signal A failed; hashing it all\n");
         pearl_matrix_hash_invalidate(g_ahash);
-        pearl_keyed_digest_int8(h_A_sig, (size_t)m * K_DIM, job_key, hash_a);
-        rehashed = (size_t)m * K_DIM / 1024;
+        pearl_keyed_digest_int8(h_A_sig, (size_t)a_rows * K_DIM, job_key, hash_a);
+        rehashed = (size_t)a_rows * K_DIM / 1024;
     }
     const double hash_sec = cp_now_sec() - t_hash;
     if(g_hash_check){
         uint8_t full[32];
-        pearl_keyed_digest_int8(h_A_sig, (size_t)m * K_DIM, job_key, full);
+        pearl_keyed_digest_int8(h_A_sig, (size_t)a_rows * K_DIM, job_key, full);
         printf("[hexagon] hash check: incremental hash_a %s the full hash\n",
                memcmp(full, hash_a, 32) == 0 ? "matches" : "DIFFERS FROM");
         if(memcmp(full, hash_a, 32) != 0){
@@ -634,7 +721,7 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
         }
     }
     uint8_t a_seed[32];
-    pearl_a_noise_seed_from_hash(g_job.b_noise_seed, hash_a, (uint32_t)m, g_job.salted, a_seed);
+    pearl_a_noise_seed_from_hash(g_job.b_noise_seed, hash_a, (uint32_t)a_rows, g_job.salted, a_seed);
     std::vector<uint32_t> pairs_a((size_t)K_DIM * 2);
     pearl_build_perm_pairs_a(a_seed, K_DIM, R_RANK, pairs_a.data());
 
@@ -702,14 +789,15 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
      * not checked yet; the host follows through the control block, checking each launch,
      * and sets its stop word on a hit or a new job. --fused-jackpot: the DSP checks each
      * launch itself and stops at the first hit; the host only verifies that hit. One call
-     * covers whole row panels with at most kSegmentBytes of signal A; the DSP thread makes
-     * the calls back to back. */
+     * covers whole row panels: all of them with constant-64, else at most kSegmentBytes of
+     * signal A; the DSP thread makes the calls back to back. */
     struct Segment {
         int row0, rows, s0, launches;
     };
     std::vector<Segment> segments;
     const int per_panel = launches[0].launches_in_panel;
-    const int seg_panels = std::max(1, (int)(kSegmentBytes / ((size_t)g_buf.rows * K_DIM)));
+    const int seg_panels = g_const64
+        ? panels : std::max(1, (int)(kSegmentBytes / ((size_t)g_buf.rows * K_DIM)));
     for(int p = 0; p < panels; p += seg_panels){
         const int np = std::min(seg_panels, panels - p);
         const int row0 = p * g_buf.rows;
@@ -738,8 +826,8 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
             uint64_t dsp_us = 0, wait_us = 0;
             int done = 0;
             const int err = cp_pearlx_scan_run(
-                g_px, h_A_sig + (size_t)g.row0 * K_DIM, g.row0, g.rows, K_DIM, g_buf.rows,
-                g_buf.cols, g.s0, kRecSlots, 0, a_seed_label, pairs_a.data(),
+                g_px, g_const64 ? nullptr : h_A_sig + (size_t)g.row0 * K_DIM, g.row0, g.rows,
+                K_DIM, g_buf.rows, g_buf.cols, g.s0, kRecSlots, 0, a_seed_label, pairs_a.data(),
                 g_fused_jackpot ? key_bound : nullptr, g_buf.ctl, g_buf.xr,
                 kRecSlots * g_buf.xr_words, &dsp_us, &wait_us, &done);
             run.dsp_us += dsp_us;
@@ -841,7 +929,7 @@ extern "C" int cp_pearl_hexagon_worker_mine_attempt(
     printf("[hexagon] scan %.3fs: DSP busy %.3fs, waited for the host %.3fs; host %s "
            "%.3fs, waiting for the DSP %.3fs; hash_a %.3fs (%zu of %zu chunks)\n", scan_sec,
            run.dsp_us / 1e6, run.wait_us / 1e6, g_fused_jackpot ? "hit check" : "jackpot",
-           check_sec, wait_sec, hash_sec, rehashed, (size_t)m * K_DIM / 1024);
+           check_sec, wait_sec, hash_sec, rehashed, (size_t)a_rows * K_DIM / 1024);
     fflush(stdout);
     if(rc != 0)
         return rc;

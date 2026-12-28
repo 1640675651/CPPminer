@@ -49,6 +49,10 @@ int cp_pearlx_chunk_cvs(CpPearlx* px, const int8_t* data, size_t raw_len, const 
  * pearl_matrix_tree_nodes(raw_len / 1024). */
 int cp_pearlx_tree_cvs(CpPearlx* px, const int8_t* data, size_t raw_len, const uint32_t key[8],
                        uint32_t* nodes, size_t nodes_words, uint64_t* dsp_us);
+/* Constant signals: every byte of signal B, and of a signal matrix passed as NULL (a_sig of
+ * set_a_gen and scan_run, data of chunk_cvs and tree_cvs), is fill (0..64) from now on; 0 at
+ * open. Fails on a libpearlx_skel.so older than this method. */
+int cp_pearlx_set_signal_fill(CpPearlx* px, int fill);
 int cp_pearlx_info(CpPearlx* px, int* hvx_contexts, int* clock_vote_err, int* clock_mhz,
                    int* vtcm_kb);
 
@@ -71,7 +75,7 @@ enum {
 enum { CP_PEARLX_STATE_HIT = 5 };
 
 /* The attempt's launches over rows [row0, row0 + rows) of A without a call per launch:
- * a_sig is those rows of signal A; panels of panel_rows, launches of launch_cols columns
+ * a_sig is those rows of signal A (NULL: constant rows, see set_signal_fill); panels of panel_rows, launches of launch_cols columns
  * numbered from s0. key_bound NULL: records mode, each launch's records into one of nbuf
  * slots of xr (xr_words in all) for the host's jackpot. key_bound (key, then bound, 8
  * words each): jackpot mode on the DSP, xr unused; the first launch with a hit ends the

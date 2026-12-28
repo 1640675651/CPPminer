@@ -93,4 +93,12 @@ interface pearlx : remote_handle64 {
    // least 2 nodes is written. nodes 128-byte aligned.
    long tree_cvs(in sequence<int8> data, in long raw_len, in sequence<uint32> key,
                  rout sequence<uint32> nodes, rout uint64 dsp_us);
+
+   // Constant signals: from this call until close, every byte of signal B is fill and so is
+   // every byte of a signal matrix passed as an empty sequence. set_b_gen adds fill to the
+   // noise; set_a_gen and scan_run accept an empty a_sig (rows of fill, nothing to map or
+   // read); chunk_cvs and tree_cvs hash raw_len bytes of fill when data is empty. fill is
+   // 0..64, so fill + noise stays within int8. 0 (the state at open) is zero-B. A library
+   // without this method returns an error, which is how the host detects it.
+   long set_signal_fill(in long fill);
 };

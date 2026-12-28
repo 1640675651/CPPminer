@@ -9,13 +9,19 @@ extern "C" {
 #endif
 
 /* Pearl on the Hexagon cDSP (HVX): fused GEMM + milestone XOR in pearlx (dsp/), 4x64
- * hash tiles, noise generated on the DSP (zero-B), host BLAKE3 jackpot. */
+ * hash tiles, noise generated on the DSP, constant-64 signals (zero-B with
+ * CP_HEXAGON_ZERO_B=1 or an older DSP library), host BLAKE3 jackpot. */
 void cp_pearl_hexagon_worker_init(void);
 void cp_pearl_hexagon_worker_shutdown(void);
 int cp_pearl_hexagon_worker_is_ready(void);
 int cp_pearl_hexagon_worker_list_devices(void);
-/* Host signal A in memory shared with the DSP (zero-filled), which reads each panel's
- * signal rows in place to generate noisy A. Needs the worker initialized. */
+/* Rows of the committed signal A for an m-row scan: m + 1 with constant-64 signals (the random
+ * row is not scanned), else m. Known once the worker is initialized. */
+int cp_pearl_hexagon_worker_proof_rows(int m);
+/* Value of every signal B^T byte (never materialized): 64 with constant-64 signals, else 0. */
+int cp_pearl_hexagon_worker_signal_bt_fill(void);
+/* Host signal A in memory shared with the DSP (zero-filled), which with zero-B reads each
+ * panel's signal rows in place to generate noisy A. Needs the worker initialized. */
 int8_t *cp_pearl_hexagon_worker_alloc_signal_a(size_t bytes);
 void cp_pearl_hexagon_worker_free_signal_a(int8_t *p);
 /* DSP launch size in 128x128 macro blocks: row_macros x col_macros (<= 0 restores the

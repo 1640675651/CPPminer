@@ -1093,6 +1093,10 @@ extern "C" int cp_worker_proof_rows(int m)
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_proof_rows(m);
 #endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_proof_rows(m);
+#endif
     return m;
 }
 
@@ -1104,6 +1108,10 @@ extern "C" int cp_worker_host_signal_rows(int m)
     /* constant-64: the host A also holds the entropy row */
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_proof_rows(m);
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_proof_rows(m);
 #endif
     return m;
 }
@@ -1126,6 +1134,10 @@ extern "C" int cp_worker_proof_bt_fill(void)
 #if defined(CP_ENABLE_CPU) && CP_ENABLE_CPU
     if(cp_worker_backend_id() == CP_BACKEND_CPU)
         return cp_cpu_worker_signal_bt_fill();
+#endif
+#if defined(CP_ENABLE_HEXAGON) && CP_ENABLE_HEXAGON
+    if(cp_worker_backend_id() == CP_BACKEND_HEXAGON)
+        return cp_pearl_hexagon_worker_signal_bt_fill();
 #endif
     return 0;
 }

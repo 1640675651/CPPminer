@@ -43,7 +43,7 @@ struct remote_rpc_control_unsigned_module {
 #define PEARLX_URI "file:///libpearlx_skel.so?pearlx_skel_handle_invoke&_modver=1.0&_dom=cdsp"
 enum { PX_SET_B = 2, PX_SET_A = 3, PX_GEMM_XOR = 4, PX_INFO = 5, PX_SCAN = 6,
        PX_SET_B_GEN = 7, PX_SET_A_GEN = 8, PX_CHUNK_CVS = 9, PX_SCAN_RUN = 10,
-       PX_TREE_CVS = 11 };
+       PX_TREE_CVS = 11, PX_SET_SIGNAL_FILL = 12 };
 
 struct CpPearlx {
     void* lib;
@@ -205,7 +205,7 @@ int cp_pearlx_set_a_gen(CpPearlx* px, const int8_t* a_sig, int row0, int rows, i
                         int nthreads, const uint32_t seed_label[16], const uint32_t* pairs,
                         uint64_t* dsp_us)
 {
-    const size_t len = (size_t)rows * (size_t)k;
+    const size_t len = a_sig ? (size_t)rows * (size_t)k : 0;
     if(len > 0x7fffffffu) return -1;
     uint32_t in[6] = {(uint32_t)len, (uint32_t)row0, (uint32_t)rows, (uint32_t)nthreads, 16,
                       (uint32_t)(2 * k)};
@@ -270,7 +270,7 @@ int cp_pearlx_scan_run(CpPearlx* px, const int8_t* a_sig, int row0, int rows, in
                        const uint32_t* key_bound, uint32_t* ctl, uint32_t* xr, size_t xr_words,
                        uint64_t* dsp_us, uint64_t* wait_us, int* launched)
 {
-    const size_t len = (size_t)rows * (size_t)k;
+    const size_t len = a_sig ? (size_t)rows * (size_t)k : 0;
     if(len > 0x7fffffffu || xr_words > 0x7fffffffu / 4) return -1;
     const uint32_t kb_words = key_bound ? 16u : 0u;
     uint32_t in[13] = {(uint32_t)len, (uint32_t)row0, (uint32_t)rows, (uint32_t)panel_rows,
@@ -301,6 +301,16 @@ int cp_pearlx_scan_run(CpPearlx* px, const int8_t* a_sig, int row0, int rows, in
     if(wait_us) *wait_us = out[1];
     if(launched) memcpy(launched, &out[2], sizeof(int));
     return err;
+}
+
+int cp_pearlx_set_signal_fill(CpPearlx* px, int fill)
+{
+    uint32_t in[1] = {(uint32_t)fill};
+    remote_arg ra[1];
+    memset(ra, 0, sizeof(ra));
+    ra[0].buf.pv = in;
+    ra[0].buf.nLen = sizeof(in);
+    return px->invoke(px->h, REMOTE_SCALARS_MAKEX(0, PX_SET_SIGNAL_FILL, 1, 0, 0, 0), ra);
 }
 
 int cp_pearlx_info(CpPearlx* px, int* hvx_contexts, int* clock_vote_err, int* clock_mhz,

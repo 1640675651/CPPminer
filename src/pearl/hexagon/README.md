@@ -8,8 +8,28 @@ contexts).
 
 | Device | Backend | Hashrate (m = n = 32768) |
 |---|---|---|
-| Snapdragon 480 cDSP | hexagon | ~403 GMAC/s while scanning, ~402 GMAC/s overall |
+| Snapdragon 480 cDSP | hexagon | ~404 GMAC/s while scanning and overall |
 | Snapdragon 480 CPU (2x A76 + 6x A55) | cpu (NEON DotProd) | ~130 GMAC/s |
+
+Signals are constant 64, as in the CPU and OpenCL backends: B^T is all 64, and
+signal A is 64 in the m scanned rows plus one random row m, which only the
+commitment and the proof cover (they span m + 1 rows). The kernel multiplies
+signed by signed either way, so its speed is the same as with zero-B. What it
+saves is around the kernel: the DSP adds 64 to the noise instead of reading
+signal A from memory, and with m = n it builds one hash tree per job instead of
+two. `CP_HEXAGON_ZERO_B=1` restores zero-B. Measured alternately at m = n =
+32768, two runs of two attempts each:
+
+| Signals | While scanning | Job setup |
+|---|---|---|
+| Constant 64 | 403.9-405.2 GMAC/s | ~0.15 s |
+| Zero-B | 401.7-402.0 GMAC/s | ~0.23 s |
+
+Constant-64 needs a `libpearlx_skel.so` with `set_signal_fill`. With an older one
+the miner prints a message and uses zero-B, so rebuild and ship the DSP library
+together with the miner.
+
+The job and scan costs below were measured with zero-B.
 
 The overall rate includes about 2 ms of host work per 10.95 s attempt, while
 the DSP is idle: the random row of signal A, its hash for the noise seed, and
@@ -98,17 +118,17 @@ backends' macro panels: by default 32 x 32 macros, so 4096 rows x 4096 columns
 
 | Step | Where | When |
 |---|---|---|
-| Hashes of the zero B^T and of signal A under the job key: chunks and tree (`pearlx tree_cvs`) | cDSP | once per job |
-| B noise seed from the zero B's root, B permutation pairs; the roots, and a copy of signal A's tree | host | once per job |
-| Noisy B (signal B = 0) generated in packed layout (`pearlx set_b_gen`) | cDSP | once per job |
-| One random row of signal A, its incremental hash, `a_noise_seed`, A permutation pairs | host | every attempt |
-| Noisy A of a row panel generated from its signal rows, in packed layout | cDSP | per panel, before its first launch |
+| Hashes of the constant B^T and of signal A's constant rows under the job key: chunks and tree (`pearlx tree_cvs`); one tree when m = n | cDSP | once per job |
+| B noise seed from B^T's root, B permutation pairs; the roots, and a copy of signal A's tree | host | once per job |
+| Noisy B (64 + noise) generated in packed layout (`pearlx set_b_gen`) | cDSP | once per job |
+| The random row m of signal A, its incremental hash, `a_noise_seed`, A permutation pairs | host | every attempt |
+| Noisy A of a row panel (64 + noise) generated in packed layout | cDSP | per panel, before its first launch |
 | GEMM + milestone XOR of the panel against one block of columns | cDSP | per launch |
 | BLAKE3 jackpot over the launch's tile XORs | host, OpenMP | per launch |
 
-The DSP runs the launches itself (`pearlx scan_run`): one call covers whole row
-panels, with at most 128 MiB of signal A (the call maps those rows into the
-DSP), so an attempt at `--m 32768` is one call and at the default size four. A
+The DSP runs the launches itself (`pearlx scan_run`): one call covers the attempt. (With zero-B the
+call maps its rows of signal A into the DSP, at most 128 MiB, so the default size
+takes four.) A
 dedicated host thread makes the calls back to back. Host and DSP follow each
 other through a 256-byte uncached control block:
 
@@ -135,9 +155,10 @@ the tile's A rows from signal A and its B columns from the job seed, using its
 own noise code (`cp_noise.c`). A wrong result from the DSP, in the kernel or in
 the noise it generated, can therefore never be submitted.
 
-Proofs use the host signal A with an all-zero B^T, like the CPU backend.
-Signal A lives in memory shared with the DSP (`cp_worker_alloc_host_signal_a`),
-which reads each panel's signal rows in place.
+Proofs use the host signal A (m + 1 rows) with an all-64 B^T, like the CPU
+backend. With zero-B, B^T is all zero, and the DSP reads each panel's signal rows
+in place from signal A, which lives in shared memory
+(`cp_worker_alloc_host_signal_a`).
 
 **Noise generation on the DSP** reproduces `cp_noise.c` bit for bit; `pearlx_test
 -G 1` checks every XOR word against host-generated matrices. For a noise row (a
@@ -152,7 +173,7 @@ The DSP handles 128 rows at a time:
 - A byte transpose makes them index-major, so one noise column for 128 rows is
   one vector subtract.
 - For A, a second transpose turns 128 columns back into rows, which get the
-  signal added and are packed into the kernel's 4-row chunks. The gather, both
+  signal (64) added and are packed into the kernel's 4-row chunks. The gather, both
   transpose passes, the add and the packing run fused in registers.
 - For B, four noise columns interleave directly into packed B's 4-byte words.
 
@@ -191,8 +212,8 @@ accumulators (4 x 128, 2 KiB) are stored next to its A, one slot per DSP
 thread. Each record buffer has 256 bytes per 4 x 128 register tile.
 
 Job setup briefly needs another ~32 MiB at the default size, freed before the
-scan: the hash tree from the DSP (max(m, n)·k / 16, rpcmem), which holds the
-zero B's tree and then signal A's. VTCM (128 KB per thread) is on-chip and
+scan: the hash tree from the DSP (max(m, n)·k / 16, rpcmem), which holds
+B^T's tree and then signal A's. VTCM (128 KB per thread) is on-chip and
 not counted.
 
 ## Files
@@ -201,10 +222,10 @@ not counted.
 |---|---|
 | `cp_pearl_hexagon_worker.cpp` | Worker: job and attempt prep (seeds, signal A, its incremental hash), the launch pipeline, jackpot, hit recompute |
 | `cp_pearlx_client.c` | FastRPC client: loads `libcdsprpc.so` at run time and marshals the `pearlx` calls by hand. No Hexagon SDK headers are needed |
-| `dsp/inc/pearlx.idl` | DSP interface: `scan_run` (an attempt's launches, run by the DSP, with the control block), `set_b_gen` (noisy B generated on the DSP), `tree_cvs` (matrix hashes: the chunks and the tree above them; `chunk_cvs`, the chunks alone, is the fallback for an older library), `info`; `set_a_gen` and `gemm_xor` (one panel / one launch per call), `set_b`, `set_a` (pack host-built matrices) and `scan` (jackpot on the DSP) are used only by the self-test |
+| `dsp/inc/pearlx.idl` | DSP interface: `scan_run` (an attempt's launches, run by the DSP, with the control block), `set_b_gen` (noisy B generated on the DSP), `tree_cvs` (matrix hashes: the chunks and the tree above them; `chunk_cvs`, the chunks alone, is the fallback for an older library), `set_signal_fill` (constant-64 signals), `info`; `set_a_gen` and `gemm_xor` (one panel / one launch per call), `set_b`, `set_a` (pack host-built matrices) and `scan` (jackpot on the DSP) are used only by the self-test |
 | `dsp/src/pearlx_imp.c` | DSP side: noise generation, packing, VTCM, threads over both HVX contexts, the DSP jackpot |
 | `dsp/src/pearlx.S`, `dsp/src/pearlx_xor.inc` | HVX kernel (Case 1.1 fold and reduction) |
-| `dsp/src/pearlx_test.c` | Android self-test against CPU references, plus timing: GEMM + XOR, the DSP jackpot (`-b` hit rate), the noise generators (`-G 1`), the chunk hashes (`-H 1`), the whole hash tree with incremental updates through the host's copy (`-H 2`), and `scan_run` against one call per launch with records read during the run and a mid-run stop (`-L 1`; `-L 2` with a host slower than the DSP; `-L 3` with the DSP idle after each launch, the case that catches missing cache cleaning), with the miner's `cp_noise.c` linked in as the reference |
+| `dsp/src/pearlx_test.c` | Android self-test against CPU references, plus timing: GEMM + XOR, the DSP jackpot (`-b` hit rate), the noise generators (`-G 1`), the chunk hashes (`-H 1`), the whole hash tree with incremental updates through the host's copy (`-H 2`), and `scan_run` against one call per launch with records read during the run and a mid-run stop (`-L 1`; `-L 2` with a host slower than the DSP; `-L 3` with the DSP idle after each launch, the case that catches missing cache cleaning), with the miner's `cp_noise.c` linked in as the reference. `-F 64` runs `-G`, `-H` and `-L` with constant-64 signals |
 | `dsp/CMakeLists.txt`, `dsp/build.ps1` | Hexagon SDK build of the DSP library and the self-test |
 
 ## Build
@@ -218,7 +239,7 @@ There are two parts:
    cd src\pearl\hexagon\dsp
    .\build.ps1                                   # hexagon_Release_toolv87_v66\ship\libpearlx_skel.so
    .\build.ps1 -NoBuild -Test "-n 32768 -r 4096 -w 4096 -g 2"   # push + self-test on the phone
-   .\build.ps1 -NoBuild -Test "-n 32768 -r 4096 -G 1"           # DSP noise vs cp_noise.c
+   .\build.ps1 -NoBuild -Test "-n 32768 -r 4096 -G 1 -F 64"     # DSP noise vs cp_noise.c
    .\build.ps1 -NoBuild -Test "-n 32768 -H 2"                    # DSP hash tree vs cp_noise.c
    ```
 

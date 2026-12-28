@@ -92,6 +92,10 @@ static void ref_tile(const int8_t *A, const int8_t *Bt, int k, int r0, int c0, u
 
 static uint64_t now_us(void);
 
+/* -F: with -G, -H and -L, signals constant at this value (set_signal_fill): B is fill + noise,
+ * and signal A is passed as an empty sequence. 0: random signal A, zero signal B. */
+static int g_fill = 0;
+
 /* Noise seed + label as the 16 words set_*_gen take. */
 static void seed_label_words(const uint8_t seed[32], const uint8_t label[32], uint32_t out[16]) {
     memcpy(out, seed, 32);
@@ -128,19 +132,24 @@ static int gen_test(remote_handle64 h, int n, int k, int rows, int row0) {
     }
     /* Signal A in the miner's range [-64, 63]. */
     for (size_t i = 0; i < (size_t)rows * k; i++)
-        sig[i] = (int8_t)((int)(lcg(&sd) >> 25) - 64);
+        sig[i] = g_fill ? (int8_t)g_fill : (int8_t)((int)(lcg(&sd) >> 25) - 64);
+    /* Generator input: constant rows are not passed at all. */
+    const int8_t *gsig = g_fill ? NULL : sig;
+    const int gsig_len = g_fill ? 0 : rows * k;
     pearl_build_perm_pairs_a(a_seed, k, 128, pairs_a);
     pearl_build_perm_pairs_b(b_seed, k, 128, pairs_b);
     uint32_t a_sl[16], b_sl[16];
     seed_label_words(a_seed, PEARL_SEED_LABEL_A, a_sl);
     seed_label_words(b_seed, PEARL_SEED_LABEL_B, b_sl);
-    printf("gen test: n=%d k=%d, panel rows %d..%d\n", n, k, row0, row0 + rows - 1);
+    printf("gen test: n=%d k=%d, panel rows %d..%d, signal fill %d\n", n, k, row0,
+           row0 + rows - 1, g_fill);
 
     int err = 0;
     uint64 us = 0, b_ref_dsp = 0, b_gen_dsp = 0, a_ref_dsp = 0, a_gen_dsp = 0;
     /* Reference: host noise, DSP packing. */
     uint64_t t0 = now_us();
     pearl_build_noisy_b(n, k, 128, b_seed, NULL, bt);
+    for (size_t i = 0; g_fill && i < (size_t)n * k; i++) bt[i] = (int8_t)(bt[i] + g_fill);
     const uint64_t b_host = now_us() - t0;
     if ((err = pearlx_set_b(h, bt, n * k, n, k, &b_ref_dsp))) goto fail;
     t0 = now_us();
@@ -156,7 +165,7 @@ static int gen_test(remote_handle64 h, int n, int k, int rows, int row0) {
 
     /* Both generated on the DSP. */
     if ((err = pearlx_set_b_gen(h, n, k, b_sl, 16, pairs_b, 2 * k, &b_gen_dsp))) goto fail;
-    if ((err = pearlx_set_a_gen(h, sig, rows * k, row0, rows, 0, a_sl, 16, pairs_a, 2 * k,
+    if ((err = pearlx_set_a_gen(h, gsig, gsig_len, row0, rows, 0, a_sl, 16, pairs_a, 2 * k,
                                 &a_gen_dsp)))
         goto fail;
     if ((err = panel_records(h, n, got, xr_words))) goto fail;
@@ -171,7 +180,7 @@ static int gen_test(remote_handle64 h, int n, int k, int rows, int row0) {
         /* Which half is wrong: generated A with the reference B, and the other way round. */
         size_t bad_a = 0, bad_b = 0;
         if ((err = pearlx_set_b(h, bt, n * k, n, k, &us))) goto fail;
-        if ((err = pearlx_set_a_gen(h, sig, rows * k, row0, rows, 0, a_sl, 16, pairs_a, 2 * k, &us)))
+        if ((err = pearlx_set_a_gen(h, gsig, gsig_len, row0, rows, 0, a_sl, 16, pairs_a, 2 * k, &us)))
             goto fail;
         if ((err = panel_records(h, n, got, xr_words))) goto fail;
         for (size_t i = 0; i < xr_words; i++) bad_a += got[i] != ref[i];
@@ -204,7 +213,7 @@ static int hash_test(remote_handle64 h, size_t bytes) {
     memcpy(key8, key, 32);
     int bad = 0;
     for (int zero = 0; zero < 2; zero++) {
-        if (zero) memset(data, 0, bytes);
+        if (zero) memset(data, g_fill, bytes);
         else fill(data, bytes, 31);
         uint64 dsp_us = 0;
         int err = pearlx_chunk_cvs(h, zero ? NULL : data, zero ? 0 : (int)bytes, (int)bytes, key8, 8,
@@ -222,7 +231,7 @@ static int hash_test(remote_handle64 h, size_t bytes) {
         const uint64_t host_us = now_us() - t1;
         const int ok = memcmp(root, ref, 32) == 0;
         printf("hash check (%s, %zu MiB): %s; DSP chunk hashes %.1f ms + host tree %.1f ms, "
-               "host full hash %.1f ms\n", zero ? "zeros" : "random", bytes >> 20,
+               "host full hash %.1f ms\n", !zero ? "random" : g_fill ? "constant" : "zeros", bytes >> 20,
                ok ? "PASS" : "FAIL", dsp_us / 1e3, tree_us / 1e3, host_us / 1e3);
         bad += !ok;
     }
@@ -247,7 +256,7 @@ static int tree_test(remote_handle64 h, size_t bytes) {
     memcpy(key8, key, 32);
     int bad = 0;
     for (int zero = 0; zero < 2; zero++) {
-        if (zero) memset(data, 0, bytes);
+        if (zero) memset(data, g_fill, bytes);
         else fill(data, bytes, 32);
         uint64 dsp_us = 0;
         int err = pearlx_tree_cvs(h, zero ? NULL : data, zero ? 0 : (int)bytes, (int)bytes, key8, 8,
@@ -278,9 +287,40 @@ static int tree_test(remote_handle64 h, size_t bytes) {
         ok = ok && !upd_bad;
         printf("tree check (%s, %zu MiB): %s; DSP chunks + tree %.1f ms, host root %.2f ms, "
                "host copy of the tree %.1f ms, 4 incremental updates %s\n",
-               zero ? "zeros" : "random", bytes >> 20, ok ? "PASS" : "FAIL", dsp_us / 1e3,
+               !zero ? "random" : g_fill ? "constant" : "zeros", bytes >> 20,
+               ok ? "PASS" : "FAIL", dsp_us / 1e3,
                root_us / 1e3, copy_us / 1e3, upd_bad ? "WRONG" : "right");
         bad += !ok;
+        if (zero) {
+            /* The miner's constant-64 signal A: the DSP tree covers all rows but the last
+             * ones, which the host hashes.. */
+            const size_t extra = 4096;
+            int8_t *more = malloc(bytes + extra);
+            if (!more) return 1;
+            memcpy(more, data, bytes);
+            fill(more + bytes, extra, 33);
+            /* Undo the updates above: the tree hashes constant data. */
+            memset(more, g_fill, bytes);
+            int pre_bad = 0;
+            for (int u = 0; u < 3; u++) {
+                uint8_t got[32];
+                if (u == 0)
+                    pearl_matrix_hash_from_tree_prefix(tree, more, bytes + extra, key,
+                                                       (const uint8_t *)nodes, chunks, got);
+                else {
+                    uint64_t off[4];
+                    for (int i = 0; i < 4; i++) off[i] = bytes + (uint64_t)i * 1024;
+                    fill(more + bytes, extra, 33 + u);
+                    pearl_matrix_hash_digest(tree, more, bytes + extra, key, off, 4, got, NULL);
+                }
+                pearl_keyed_digest_int8(more, bytes + extra, key, ref);
+                pre_bad += memcmp(got, ref, 32) != 0;
+            }
+            printf("tree + 1 random row check: %s (first hash and 2 updates, %d wrong)\n",
+                   pre_bad ? "FAIL" : "PASS", pre_bad);
+            bad += pre_bad != 0;
+            free(more);
+        }
     }
     pearl_matrix_hash_free(tree);
     rpcmem_free(nodes);
@@ -310,7 +350,7 @@ typedef struct {
 static void *run_thread(void *arg) {
     run_call *c = arg;
     c->t_start = now_us();
-    c->err = pearlx_scan_run(c->h, c->sig, c->rows * c->k, 0, c->rows, c->panel_rows, c->cols,
+    c->err = pearlx_scan_run(c->h, g_fill ? NULL : c->sig, g_fill ? 0 : c->rows * c->k, 0, c->rows, c->panel_rows, c->cols,
                              0, c->nbuf, 0, c->seed_label, 16, c->pairs, 2 * c->k, c->key_bound,
                              c->key_bound ? 16 : 0, c->ctl,
                              CTL_WORDS, c->xr, (int)c->xr_words, &c->dsp_us, &c->wait_us,
@@ -418,7 +458,7 @@ static int run_test(remote_handle64 h, int n, int k, int rows, int cols, int pan
         b_seed[i] = (uint8_t)(lcg(&sd) >> 24);
     }
     for (size_t i = 0; i < (size_t)m * k; i++)
-        sig[i] = (int8_t)((int)(lcg(&sd) >> 25) - 64);
+        sig[i] = g_fill ? (int8_t)g_fill : (int8_t)((int)(lcg(&sd) >> 25) - 64);
     pearl_build_perm_pairs_a(a_seed, k, 128, pairs_a);
     pearl_build_perm_pairs_b(b_seed, k, 128, pairs_b);
     uint32_t a_sl[16], b_sl[16];
@@ -568,11 +608,12 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[a], "-G")) gen = v;
         else if (!strcmp(argv[a], "-H")) hash = v;
         else if (!strcmp(argv[a], "-L")) run = v;
+        else if (!strcmp(argv[a], "-F")) g_fill = v;
         else { printf("unknown option %s\n", argv[a]); return 1; }
     }
     printf("Usage: pearlx_test [-n N] [-k K] [-r rows/panel] [-w cols/call] [-g panels]"
            " [-t threads] [-c 0|1] [-s samples/call] [-j 0|1] [-b hit_bits] [-u 0|1]"
-           " [-G 0|1] [-H 0|1|2] [-L 0|1|2|3|4]\n");
+           " [-G 0|1] [-H 0|1|2] [-L 0|1|2|3|4] [-F fill]\n");
     /* scan cross-check: a fixed key and a bound hitting 1 in 2^hit_bits hash tiles. */
     uint32_t key_bound[16];
     for (int i = 0; i < 8; i++) key_bound[i] = 0x9E3779B9u * (uint32_t)(i + 1);
@@ -618,6 +659,10 @@ int main(int argc, char *argv[]) {
     printf("pearlx: n=%d k=%d, %d panels of %d rows, %d columns per call; DSP %d HVX, %d MHz, "
            "VTCM %d KB, vote %s\n", n, k, panels, rows, cols, hvx, mhz, vtcm, vote ? "FAILED" : "ok");
 
+    if (g_fill && (err = pearlx_set_signal_fill(h, g_fill))) {
+        printf("ERROR 0x%x: set_signal_fill\n", err);
+        goto bail;
+    }
     if (run) {
         err = run_test(h, n, k, rows, cols, panels, run, key_bound);
         pearlx_close(h);

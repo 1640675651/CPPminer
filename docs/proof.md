@@ -223,7 +223,7 @@ Proofs commit the actual signal strips via Merkle (`cp_proof_build` takes `a` an
 
 1. **A-side noisy range unchanged.** Zero-B only tightens the **B** operand; **A** remains wide int8 after noise. Jackpot correctness still requires zk-pow’s int32 MAC `(s_a + n_a) * (s_b + n_b)`; FastU8S8 on CPU is only an approximation unless verified exactly.
 2. **Search space.** Fixing B = 0 changes which `(A, B)` pairs are explored; that is a mining strategy, not a protocol violation.
-3. **CUDA defaults to zero-B; CPU and OpenCL default to constant-64 signals** (`CP_CPU_ZERO_B=1` / `CP_OCL_CONST64=0` restore zero-B). With zero-B, signal `B^T = 0` and only A is randomized per attempt (CUDA/OpenCL: GPU RNG; CPU: sparse CSPRNG pokes); with constant-64, A and `B^T` are 64 and the per-attempt entropy is one committed A row the GEMM never scans.
+3. **CUDA defaults to zero-B; CPU, OpenCL and Hexagon default to constant-64 signals** (`CP_CPU_ZERO_B=1` / `CP_OCL_CONST64=0` / `CP_HEXAGON_ZERO_B=1` restore zero-B). With zero-B, signal `B^T = 0` and only A is randomized per attempt (CUDA/OpenCL: GPU RNG; CPU: sparse CSPRNG pokes); with constant-64, A and `B^T` are 64 and the per-attempt entropy is one committed A row the GEMM never scans.
 
 ### Compact dependency summary
 

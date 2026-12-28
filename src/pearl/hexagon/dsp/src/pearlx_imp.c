@@ -83,6 +83,8 @@ typedef struct {
     // set_b_gen / set_a_gen: per-thread noise tables and noise columns.
     HVX_Vector *gen_scratch;
     int gen_threads;
+    // set_signal_fill: the byte every element of a constant signal matrix has (0: zero-B).
+    int fill;
 } pearlx_ctx;
 
 // Pin core and bus clocks at their highest corner and keep the DSP out of
@@ -155,6 +157,13 @@ int pearlx_info(remote_handle64 h, int *hvx_contexts, int *clock_vote_err, int *
     while ((t1 = HAP_perf_get_time_us()) - t0 < 2000)
         ;
     *clock_mhz = (int)((HAP_perf_get_pcycles() - c0) / (t1 - t0));
+    return AEE_SUCCESS;
+}
+
+int pearlx_set_signal_fill(remote_handle64 h, int fill) {
+    if (fill < 0 || fill > 64)          // noise is within [-63, 63]
+        return AEE_EBADPARM;
+    ((pearlx_ctx *)h)->fill = fill;
     return AEE_SUCCESS;
 }
 
@@ -969,14 +978,16 @@ typedef struct {
     const uint32 *seed_label, *pairs;
     int nt0, nt1;                   // column tiles
     HVX_Vector *scratch;
+    int fill;                       // every byte of signal B
 } gen_b_job;
 
-// Noisy B (signal B = 0) straight into the packed layout: vector (g, q) of column tile nt
+// Noisy B (signal B = fill) straight into the packed layout: vector (g, q) of column tile nt
 // holds the 4 values of k from 4g of columns 128 nt + 32 q + lane, one word per column.
 static void gen_b_run(void *arg) {
     const gen_b_job *j = arg;
     const gx_problem *p = j->p;
     HVX_Vector *el_t = j->scratch;
+    const HVX_Vector fill = Q6_V_vsplat_R(j->fill * 0x01010101);
     for (int nt = j->nt0; nt < j->nt1; nt++) {
         gen_tables(nt * NT_COLS, j->seed_label, el_t);
         HVX_Vector *out = j->Bz + (size_t)nt * p->Kg * NV;
@@ -984,7 +995,8 @@ static void gen_b_run(void *arg) {
             HVX_Vector nz[4];
             for (int q = 0; q < 4; q++) {
                 const uint32 *pr = j->pairs + 2 * (4 * g + q);
-                nz[q] = Q6_Vb_vsub_VbVb(el_t[pr[0] & (GEN_RANK - 1)], el_t[pr[1] & (GEN_RANK - 1)]);
+                nz[q] = Q6_Vb_vadd_VbVb(fill, Q6_Vb_vsub_VbVb(el_t[pr[0] & (GEN_RANK - 1)],
+                                                              el_t[pr[1] & (GEN_RANK - 1)]));
             }
             // Bytes of k = 4g .. 4g + 3 into one word per column.
             HVX_VectorPair a = Q6_W_vshuff_VVR(nz[1], nz[0], -1);
@@ -1001,7 +1013,8 @@ static void gen_b_run(void *arg) {
 
 typedef struct {
     const gx_problem *p;
-    const int8 *sig;                // the panel's signal rows, row-major
+    const int8 *sig;                // the panel's signal rows, row-major; NULL: all fill
+    int fill;
     const uint32 *seed_label, *pairs;
     int row0;                       // global row of the panel's first row
     int b0, b1;                     // 128-row blocks of the panel
@@ -1016,6 +1029,7 @@ static void gen_a_run(void *arg) {
     const gx_problem *p = j->p;
     const int K = p->K;
     HVX_Vector *el_t = j->scratch, *nz = j->scratch + GEN_RANK;
+    const HVX_Vector fill = Q6_V_vsplat_R(j->fill * 0x01010101);
     for (int b = j->b0; b < j->b1; b++) {
         const int r0 = b * GEN_ROWS;
         gen_tables(j->row0 + r0, j->seed_label, el_t);
@@ -1067,8 +1081,10 @@ static void gen_a_run(void *arg) {
 #pragma clang loop unroll(full)
                     for (int q = 0; q < MR; q++) {
                         const int row = r0 + 16 * g + MR * tt + q;
-                        const int8 *sig = j->sig + (size_t)row * K + 128 * c4;
-                        r[q] = Q6_Vb_vadd_VbVb(v[MR * tt + q], *(const HVX_UVector *)sig);
+                        r[q] = Q6_Vb_vadd_VbVb(v[MR * tt + q],
+                                               j->sig ? *(const HVX_UVector *)(j->sig + (size_t)row * K +
+                                                                               128 * c4)
+                                                      : fill);
                     }
                     HVX_VectorPair p01 = Q6_W_vshuff_VVR(r[1], r[0], -32);
                     HVX_VectorPair p23 = Q6_W_vshuff_VVR(r[3], r[2], -32);
@@ -1115,7 +1131,7 @@ int pearlx_set_b_gen(remote_handle64 h, int n, int k, const uint32 *seed_label, 
     gen_b_job jb[MAX_NUM_WORKERS];
     for (int t = 0; t < nb; t++)
         jb[t] = (gen_b_job){ &p, Bz, seed_label, pairs, p.Nt * t / nb, p.Nt * (t + 1) / nb,
-                             ctx->gen_scratch + (size_t)t * GEN_SCRATCH };
+                             ctx->gen_scratch + (size_t)t * GEN_SCRATCH, ctx->fill };
     err = run_hvx_jobs(ctx, nb, gen_b_run, jb, sizeof(jb[0]));
     if (err) {
         free(Bz);
@@ -1129,7 +1145,7 @@ int pearlx_set_b_gen(remote_handle64 h, int n, int k, const uint32 *seed_label, 
 }
 
 // The packed row panel of noisy A from its signal rows A (rows of them, noise rows from
-// row0); rows a multiple of GEN_ROWS.
+// row0); rows a multiple of GEN_ROWS. A NULL: every signal byte is ctx->fill.
 static int gen_a_panel(pearlx_ctx *ctx, const int8 *A, int row0, int rows, int nthreads,
                        const uint32 *seed_label, const uint32 *pairs) {
     gx_problem p;
@@ -1142,7 +1158,7 @@ static int gen_a_panel(pearlx_ctx *ctx, const int8 *A, int row0, int rows, int n
     const int na = ctx->a_threads < blocks ? ctx->a_threads : blocks;
     gen_a_job ja[MAX_NUM_WORKERS];
     for (int t = 0; t < na; t++)
-        ja[t] = (gen_a_job){ &p, A, seed_label, pairs, row0, blocks * t / na,
+        ja[t] = (gen_a_job){ &p, A, ctx->fill, seed_label, pairs, row0, blocks * t / na,
                              blocks * (t + 1) / na, ctx->gen_scratch + (size_t)t * GEN_SCRATCH };
     err = run_hvx_jobs(ctx, na, gen_a_run, ja, sizeof(ja[0]));
     if (err)
@@ -1157,11 +1173,11 @@ int pearlx_set_a_gen(remote_handle64 h, const int8 *A, int ALen, int row0, int r
     pearlx_ctx *ctx = (pearlx_ctx *)h;
     if (!ctx->Bz)
         return AEE_EBADSTATE;
-    if (row0 < 0 || rows <= 0 || rows % GEN_ROWS || (int64)rows * ctx->k > ALen ||
+    if (row0 < 0 || rows <= 0 || rows % GEN_ROWS || (ALen && (int64)rows * ctx->k > ALen) ||
         slLen < 16 || pairsLen < 2 * ctx->k)
         return AEE_EBADPARM;
     uint64 t0 = HAP_perf_get_time_us();
-    int err = gen_a_panel(ctx, A, row0, rows, nthreads, seed_label, pairs);
+    int err = gen_a_panel(ctx, ALen ? A : NULL, row0, rows, nthreads, seed_label, pairs);
     *dsp_us = HAP_perf_get_time_us() - t0;
     return err;
 }
@@ -1183,7 +1199,7 @@ int pearlx_scan_run(remote_handle64 h, const int8 *A, int ALen, int row0, int ro
     const int jackpot = kbLen > 0;
     if (row0 < 0 || rows <= 0 || rows % GEN_ROWS || panel_rows <= 0 || panel_rows % GEN_ROWS ||
         launch_cols <= 0 || launch_cols % NT_COLS || s0 < 0 || nbuf < 1 ||
-        (int64)rows * k > ALen || slLen < 16 || pairsLen < 2 * k || ctlLen < CTL_WORDS ||
+        (ALen && (int64)rows * k > ALen) || slLen < 16 || pairsLen < 2 * k || ctlLen < CTL_WORDS ||
         ((uintptr_t)ctl_words & (VBYTES - 1)) || ((uintptr_t)xr & (VBYTES - 1)) ||
         (jackpot && (kbLen < 16 || k != JP_MS * 128)))
         return AEE_EBADPARM;
@@ -1214,7 +1230,8 @@ int pearlx_scan_run(remote_handle64 h, const int8 *A, int ALen, int row0, int ro
             break;
         }
         uint64 t0 = HAP_perf_get_time_us();
-        err = gen_a_panel(ctx, A + (size_t)r * k, row0 + r, prows, nthreads, seed_label, pairs);
+        err = gen_a_panel(ctx, ALen ? A + (size_t)r * k : NULL, row0 + r, prows, nthreads,
+                          seed_label, pairs);
         busy += HAP_perf_get_time_us() - t0;
         for (int col0 = 0; col0 < n && !err && !stopped; col0 += launch_cols, s++) {
             const int cols = n - col0 < launch_cols ? n - col0 : launch_cols;
@@ -1290,7 +1307,8 @@ int pearlx_scan_run(remote_handle64 h, const int8 *A, int ALen, int row0, int ro
 #define CV_GROUP 32                 // chunks per vector
 
 typedef struct {
-    const uint8 *data;              // NULL: all-zero data
+    const uint8 *data;              // NULL: every byte is fill
+    int fill;
     const uint32 *key;
     uint32 *cvs;                    // 8 words per chunk
     int g0, g1;                     // groups of CV_GROUP chunks
@@ -1311,7 +1329,7 @@ static void cv_run(void *arg) {
             if (!j->data) {
                 HVX_Vector m[16];
                 for (int w = 0; w < 16; w++)
-                    m[w] = Q6_V_vzero();
+                    m[w] = Q6_V_vsplat_R(j->fill * 0x01010101);
                 b3_compress(m, cv, counter, f0);
                 b3_compress(m, cv, counter, f1);
                 continue;
@@ -1356,7 +1374,7 @@ static int cv_level(pearlx_ctx *ctx, const uint8 *data, int raw_len, const uint3
     const int nc = nthreads < groups ? nthreads : groups;
     cv_job jc[MAX_NUM_WORKERS];
     for (int t = 0; t < nc; t++)
-        jc[t] = (cv_job){ data, key, cvs, groups * t / nc, groups * (t + 1) / nc };
+        jc[t] = (cv_job){ data, ctx->fill, key, cvs, groups * t / nc, groups * (t + 1) / nc };
     return run_hvx_jobs(ctx, nc, cv_run, jc, sizeof(jc[0]));
 }
 

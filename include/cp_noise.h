@@ -90,6 +90,11 @@ size_t pearl_matrix_tree_nodes(size_t num_chunks);
  * pearl_matrix_hash_digest calls on mat are incremental. */
 int pearl_matrix_hash_from_tree(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
                                 const uint8_t key[32], const uint8_t* tree, uint8_t out[32]);
+/* Same for a tree over only the first tree_chunks chunks of mat (constant-64 signal A: the DSP
+ * hashes the m constant rows, the random row after them is hashed here). h must be given. */
+int pearl_matrix_hash_from_tree_prefix(PearlMatrixHash* h, const int8_t* mat, size_t raw_len,
+                                       const uint8_t key[32], const uint8_t* tree,
+                                       size_t tree_chunks, uint8_t out[32]);
 
 int pearl_effective_seed(const uint8_t* header, int header_len, uint64_t nonce,
                          uint8_t* out, int out_cap);
