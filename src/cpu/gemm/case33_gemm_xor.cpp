@@ -145,8 +145,23 @@ int detect_thread_count() {
 #endif
 }
 
+/* I8MM consumes two rows (or two B columns) of eight signed bytes per vector.
+ * Write this order directly from row-major inputs, once per packed panel. */
+void pack_i8mm_group(const int8_t *src, int K, int8_t *dst) {
+    static_assert(kMR == 8 && kColsPerGroup == 8 && kKR % 8 == 0);
+    for (int k = 0; k < kKR; k += 8) {
+        for (int r = 0; r < 8; ++r) {
+            std::memcpy(dst + k * 8 + r * 8, src + static_cast<size_t>(r) * K + k, 8);
+        }
+    }
+}
+
 void pack_a_panel(const int8_t *a, int row0, int k_base, int K, int8_t *a_tile,
-                  bool offset_a128) {
+                  bool offset_a128, bool i8mm) {
+    if (i8mm) {
+        pack_i8mm_group(a + static_cast<size_t>(row0) * K + k_base, K, a_tile);
+        return;
+    }
     constexpr int kRowsPerVector = 8;
     for (int rg = 0; rg < kMR / kRowsPerVector; ++rg) {
         for (int kg = 0; kg < kKR / kRank; ++kg) {
@@ -167,7 +182,15 @@ void pack_a_panel(const int8_t *a, int row0, int k_base, int K, int8_t *a_tile,
     }
 }
 
-void pack_b_panel(const int8_t *b, int col0, int k_base, int K, int8_t *b_tile) {
+void pack_b_panel(const int8_t *b, int col0, int k_base, int K, int8_t *b_tile,
+                  bool i8mm) {
+    if (i8mm) {
+        for (int jg = 0; jg < kNR / kColsPerGroup; ++jg) {
+            const size_t col = static_cast<size_t>(col0 + jg * kColsPerGroup);
+            pack_i8mm_group(b + col * K + k_base, K, b_tile + jg * kColsPerGroup * kKR);
+        }
+        return;
+    }
     constexpr int kKGroups = kKR / kRank;
     for (int jg = 0; jg < kNR / kColsPerGroup; ++jg) {
         for (int kg = 0; kg < kKGroups; ++kg) {
@@ -185,7 +208,7 @@ void pack_b_panel(const int8_t *b, int col0, int k_base, int K, int8_t *b_tile) 
 }
 
 void prepack_a_all(const int8_t *a, int M, int K, int blocks_k, bool offset_a128,
-                   std::vector<int8_t> *out) {
+                   std::vector<int8_t> *out, bool i8mm = false) {
     const int tile_rows = M / kMR;
     out->assign(static_cast<size_t>(tile_rows) * static_cast<size_t>(blocks_k) *
                         static_cast<size_t>(kPanelA),
@@ -199,13 +222,13 @@ void prepack_a_all(const int8_t *a, int M, int K, int blocks_k, bool offset_a128
                     (static_cast<size_t>(tr) * static_cast<size_t>(blocks_k) +
                      static_cast<size_t>(kb)) *
                     static_cast<size_t>(kPanelA);
-            pack_a_panel(a, tr * kMR, kb * kKR, K, out->data() + idx, offset_a128);
+            pack_a_panel(a, tr * kMR, kb * kKR, K, out->data() + idx, offset_a128, i8mm);
         }
     }
 }
 
 void prepack_b_all(const int8_t *b, int N, int K, int blocks_k, int tile_cols,
-                   std::vector<int8_t> *out) {
+                   std::vector<int8_t> *out, bool i8mm = false) {
     out->assign(static_cast<size_t>(tile_cols) * static_cast<size_t>(blocks_k) *
                         static_cast<size_t>(kPanelB),
                 0);
@@ -218,7 +241,7 @@ void prepack_b_all(const int8_t *b, int N, int K, int blocks_k, int tile_cols,
                     (static_cast<size_t>(tc) * static_cast<size_t>(blocks_k) +
                      static_cast<size_t>(kb)) *
                     static_cast<size_t>(kPanelB);
-            pack_b_panel(b, tc * kNR, kb * kKR, K, out->data() + idx);
+            pack_b_panel(b, tc * kNR, kb * kKR, K, out->data() + idx, i8mm);
         }
     }
 }
@@ -957,12 +980,13 @@ int case33_test_fused_prepack_impl(int M, int N, int K, int rank) {
     }
 
     /* The reference must pack A the way the resolved ISA expects: x86 u8s8
-     * kernels take A+128, ARM (DotProd/NEON) and scalar take signed A. Passing
-     * `true` unconditionally made the test fail on every ARM device. */
+     * kernels take A+128, ARM and scalar take signed A. I8MM uses groups of eight. */
     std::vector<int8_t> ref_a;
     std::vector<int8_t> ref_b;
-    prepack_a_all(noisy_a.data(), M, K, blocks_k, gemm.fast_u8s8_active(), &ref_a);
-    prepack_b_all(noisy_b.data(), N, K, blocks_k, tile_cols, &ref_b);
+    prepack_a_all(noisy_a.data(), M, K, blocks_k, gemm.fast_u8s8_active(), &ref_a,
+                  gemm.isa_used() == Case33Isa::I8mm);
+    prepack_b_all(noisy_b.data(), N, K, blocks_k, tile_cols, &ref_b,
+                  gemm.isa_used() == Case33Isa::I8mm);
     if (gemm.tile16x4_active()) {
         relayout_b_quarters(ref_b.data(), tile_cols, blocks_k);
     }
@@ -1277,7 +1301,8 @@ bool Case33GemmXor::fused_noisy_prepack_b_(const int8_t *b_signal,
                 const size_t idx = (static_cast<size_t>(tc) * static_cast<size_t>(blocks_k_) +
                                     static_cast<size_t>(kb)) *
                                    static_cast<size_t>(kPanelB);
-                pack_b_panel(stripe.data(), 0, kb * kKR, K_, scan->data() + idx);
+                pack_b_panel(stripe.data(), 0, kb * kKR, K_, scan->data() + idx,
+                             isa_used_ == Case33Isa::I8mm);
             }
         }
     }
@@ -1331,7 +1356,8 @@ bool Case33GemmXor::fused_noisy_prepack_a_(const int8_t *a_signal,
                 const size_t idx = (static_cast<size_t>(tr) * static_cast<size_t>(blocks_k_) +
                                     static_cast<size_t>(kb)) *
                                    static_cast<size_t>(kPanelA);
-                pack_a_panel(stripe.data(), 0, kb * kKR, K_, scan->data() + idx, offset_a128);
+                pack_a_panel(stripe.data(), 0, kb * kKR, K_, scan->data() + idx, offset_a128,
+                             isa_used_ == Case33Isa::I8mm);
             }
         }
     }
@@ -1382,12 +1408,14 @@ bool Case33GemmXor::prepare_job_b(int M, int N, int K, std::vector<int8_t> *b_bu
         }
         if (prepack_mode_ == Case33PrepackMode::ReuseScanBuf) {
             std::vector<int8_t> prepacked;
-            prepack_b_all(b_row, N_, K_, blocks_k_, N_ / kNR, &prepacked);
+            prepack_b_all(b_row, N_, K_, blocks_k_, N_ / kNR, &prepacked,
+                          isa_used_ == Case33Isa::I8mm);
             std::swap(*b_buf, prepacked);
             b_pre_.clear();
             b_scan_ = b_buf->data();
         } else {
-            prepack_b_all(b_row, N_, K_, blocks_k_, N / kNR, &b_pre_);
+            prepack_b_all(b_row, N_, K_, blocks_k_, N / kNR, &b_pre_,
+                          isa_used_ == Case33Isa::I8mm);
             b_scan_ = b_pre_.data();
         }
     }
@@ -1425,15 +1453,18 @@ bool Case33GemmXor::prepare_attempt_a(std::vector<int8_t> *a_buf, const int8_t *
         }
         if (prepack_mode_ == Case33PrepackMode::ReuseScanBuf) {
             std::vector<int8_t> prepacked;
-            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &prepacked);
+            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &prepacked,
+                          isa_used_ == Case33Isa::I8mm);
             std::swap(*a_buf, prepacked);
             a_pre_.clear();
             a_scan_ = a_buf->data();
         } else if (use_fast) {
-            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &a_pre_);
+            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, offset_u8s8_(), &a_pre_,
+                          isa_used_ == Case33Isa::I8mm);
             a_scan_ = a_pre_.data();
         } else {
-            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, false, &a_pre_);
+            prepack_a_all(a_buf->data(), M_, K_, blocks_k_, false, &a_pre_,
+                          isa_used_ == Case33Isa::I8mm);
             a_scan_ = a_pre_.data();
         }
     }

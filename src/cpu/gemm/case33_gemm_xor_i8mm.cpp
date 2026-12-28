@@ -11,25 +11,13 @@ constexpr int kNR = Case33GemmXor::kNR;
 constexpr int kKR = Case33GemmXor::kKR;
 constexpr int kPanelA = kKR * kMR;
 constexpr int kPanelB = kKR * kNR;
-constexpr int kKGroups = kKR / 4;
+constexpr int kKGroups = kKR / 8;
 constexpr int kColsPerGroup = 8;
 constexpr int kColGroups = kNR / kColsPerGroup;
 
 static_assert(kMR == 8, "I8MM kernel assumes 8 rows per micro tile");
 static_assert(kNR % kColsPerGroup == 0, "I8MM kernel assumes 8-column groups");
-static_assert(kKGroups % 2 == 0, "I8MM kernel consumes two 4-k groups (8 k) per step");
-
-/* Interleave two 4-k groups of the same 4 rows (or columns) into two 2x8 smmla operands.
- *   g0 = [x0 k0-3 | x1 k0-3 | x2 k0-3 | x3 k0-3]   (as 4 x int32)
- *   g1 = [x0 k4-7 | x1 k4-7 | x2 k4-7 | x3 k4-7]
- *   zip1 -> [x0 k0-3 | x0 k4-7 | x1 k0-3 | x1 k4-7] = rows/cols x0, x1 of 8 k
- *   zip2 -> [x2 k0-3 | x2 k4-7 | x3 k0-3 | x3 k4-7] = rows/cols x2, x3 of 8 k */
-inline int8x16_t zip_lo(int8x16_t g0, int8x16_t g1) {
-    return vreinterpretq_s8_s32(vzip1q_s32(vreinterpretq_s32_s8(g0), vreinterpretq_s32_s8(g1)));
-}
-inline int8x16_t zip_hi(int8x16_t g0, int8x16_t g1) {
-    return vreinterpretq_s8_s32(vzip2q_s32(vreinterpretq_s32_s8(g0), vreinterpretq_s32_s8(g1)));
-}
+static_assert(kKR % 8 == 0, "I8MM consumes 8 k per step");
 
 /* XOR all 32-bit lanes of the 16 accumulators of one 8x8 column group. */
 inline uint32_t xor_accumulators(const int32x4_t (*acc)[4]) {
@@ -53,12 +41,9 @@ inline uint32_t xor_accumulators(const int32x4_t (*acc)[4]) {
  *   acc[2] += A.row1 . B.col0   acc[3] += A.row1 . B.col1
  * i.e. 32 MAC per instruction (sdot: 16).
  *
- * Packed layouts (unchanged):
- *   A panel = kKR x kMR bytes; k-group kg (4 k) = 32 bytes = 8 rows x 4 k, row r at +4r.
- *   B panel = kKR x kNR bytes; (jg, kg) group = 32 bytes = 8 cols x 4 k, col c at +4c.
- * Two consecutive k-groups (8 k) are combined with vzip1q_s32/vzip2q_s32 (see zip_lo/zip_hi)
- * into the 2x8 operands: A rows {0,1},{2,3},{4,5},{6,7} and B cols {0,1},{2,3},{4,5},{6,7}
- * of the current 8-column group, giving 4 x 4 = 16 smmla per 8 k per column group.
+ * Panels store 8 rows (A) or columns (B) of 8 k per 64-byte group, in
+ * SMMLA operand order. Each 8-column half of B spans kKR * 8 bytes.
+ * The 4 row pairs by 4 column pairs give 16 SMMLA per 8 k.
  *
  * Accumulator layout: acc[rp][cp] holds
  *   [ C(2rp, 2cp)  C(2rp, 2cp+1)  C(2rp+1, 2cp)  C(2rp+1, 2cp+1) ]
@@ -82,28 +67,18 @@ void case33_i8mm_micro_gemm_xor_fused_k(
         for (int ms = 0; ms < blocks_k; ++ms) {
             const int8_t *a_tile = a_base + static_cast<size_t>(ms) * kPanelA;
             const int8_t *b_tile = b_base + static_cast<size_t>(ms) * kPanelB +
-                                   static_cast<size_t>(jg) * kKGroups * 32;
-            for (int kg = 0; kg < kKGroups; kg += 2) {
-                const int8_t *a_group = a_tile + static_cast<size_t>(kg) * 32;
-                const int8_t *b_group = b_tile + static_cast<size_t>(kg) * 32;
-                /* k-group kg: k0-3, k-group kg+1 (at +32): k4-7 */
-                const int8x16_t a0 = vld1q_s8(a_group);      /* rows 0-3 x k0-3 */
-                const int8x16_t a1 = vld1q_s8(a_group + 16); /* rows 4-7 x k0-3 */
-                const int8x16_t a2 = vld1q_s8(a_group + 32); /* rows 0-3 x k4-7 */
-                const int8x16_t a3 = vld1q_s8(a_group + 48); /* rows 4-7 x k4-7 */
-                const int8x16_t A01 = zip_lo(a0, a2);        /* rows 0,1 x k0-7 */
-                const int8x16_t A23 = zip_hi(a0, a2);        /* rows 2,3 x k0-7 */
-                const int8x16_t A45 = zip_lo(a1, a3);        /* rows 4,5 x k0-7 */
-                const int8x16_t A67 = zip_hi(a1, a3);        /* rows 6,7 x k0-7 */
-
-                const int8x16_t b0 = vld1q_s8(b_group);      /* cols 0-3 x k0-3 */
-                const int8x16_t b1 = vld1q_s8(b_group + 16); /* cols 4-7 x k0-3 */
-                const int8x16_t b2 = vld1q_s8(b_group + 32); /* cols 0-3 x k4-7 */
-                const int8x16_t b3 = vld1q_s8(b_group + 48); /* cols 4-7 x k4-7 */
-                const int8x16_t B01 = zip_lo(b0, b2);        /* cols 0,1 x k0-7 */
-                const int8x16_t B23 = zip_hi(b0, b2);        /* cols 2,3 x k0-7 */
-                const int8x16_t B45 = zip_lo(b1, b3);        /* cols 4,5 x k0-7 */
-                const int8x16_t B67 = zip_hi(b1, b3);        /* cols 6,7 x k0-7 */
+                                   static_cast<size_t>(jg) * kKR * kColsPerGroup;
+            for (int kg = 0; kg < kKGroups; ++kg) {
+                const int8_t *a_group = a_tile + static_cast<size_t>(kg) * 64;
+                const int8_t *b_group = b_tile + static_cast<size_t>(kg) * 64;
+                const int8x16_t A01 = vld1q_s8(a_group);
+                const int8x16_t A23 = vld1q_s8(a_group + 16);
+                const int8x16_t A45 = vld1q_s8(a_group + 32);
+                const int8x16_t A67 = vld1q_s8(a_group + 48);
+                const int8x16_t B01 = vld1q_s8(b_group);
+                const int8x16_t B23 = vld1q_s8(b_group + 16);
+                const int8x16_t B45 = vld1q_s8(b_group + 32);
+                const int8x16_t B67 = vld1q_s8(b_group + 48);
 
                 acc[0][0] = vmmlaq_s32(acc[0][0], A01, B01);
                 acc[0][1] = vmmlaq_s32(acc[0][1], A01, B23);
