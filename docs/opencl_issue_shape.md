@@ -58,7 +58,8 @@ Only applies when the scalar nest is built (no int8 dot backend, or `--ocl-issue
 otherwise the miner warns that the flag is ignored. `int` and `mad24` update the int32 tile on
 every MAC, so the kernel fully unrolls every loop over it to keep it in registers. Float keeps
 its panel because float is only exact below 2^24, so it must be flushed every KR.
-`CP_OCL_GCN=1/0` overrides the GCN detection used by `auto`.
+`CP_OCL_GCN=1/0` overrides the GCN detection used by `auto`. The `auto` choices on this page are rows of
+the defaults table in `src/opencl/ocl_device_profile.cpp`.
 
 **Packed mad24** (`CASE32_MAD24X2`) puts two columns of B into one 24-bit operand, so every `mad24`
 does two MACs. It needs constant-64 operands: a small prep pass takes the 64 out of A and B, which
@@ -67,7 +68,8 @@ result is exact, and the 64s are added back from precomputed sums at every miles
 kernel hashes the message words. It is the default for `mad24` on Adreno (GPUs without an int8 dot
 product) and off elsewhere; `CP_OCL_MAD24_PACK=1/0` overrides that. `CP_OCL_MAD24_IMAGE=1/0` selects
 image or buffer reads (default: images on Adreno). With `CP_OCL_CONST64=0`, `--cpu-gen`,
-`--ocl-lds on` or `--ocl-double-buff on` the one-value loops run instead.
+`--ocl-lds on` or `--ocl-double-buff on`, or when the macro block needs more work-items than the GPU
+allows per group, the one-value loops run instead and the start-up settings list says why.
 
 ### LDS staging (`--ocl-lds`)
 

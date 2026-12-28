@@ -1,6 +1,7 @@
 // Pearl V4 dense scan on OpenCL (Intel Arc): host side. See include/cp_fp8_ocl.h.
 #include "cp_fp8_ocl.h"
 
+#include "ocl_device_profile.hpp"
 #include "opencl_context.hpp"
 
 #include <algorithm>
@@ -196,8 +197,7 @@ DeviceState* device_state(int device, uint32_t h, uint32_t w, char* error, size_
                           ext.find("cl_khr_integer_dot_product") != std::string::npos;
             // Portable dot4 fixq: AMD GPUs (sdot4 / sudot4 builtins), or forced on any
             // device with CP_FP8_PORTABLE=1 (testing); CP_FP8_NO_PORTABLE disables it.
-            const std::string& vendor = st->ctx.vendor_name;
-            st->fq_amd = vendor.find("AMD") != std::string::npos || vendor.find("Advanced Micro Devices") != std::string::npos;
+            st->fq_amd = ocl_vendor(st->ctx.vendor_name, st->ctx.platform_name, st->ctx.device_name) == OclVendor::Amd;
             st->fq_khr = ext.find("cl_khr_integer_dot_product") != std::string::npos;
             const char* port = std::getenv("CP_FP8_PORTABLE");
             if(port && port[0] == '1'){

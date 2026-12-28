@@ -1,43 +1,11 @@
 #pragma once
 
+#include "ocl_device_profile.hpp"
 #include "opencl_context.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
-
-/* Concrete GEMM 4-wide MAC implementation compiled into the OpenCL kernel. */
-enum class Case32OclDotBackend {
-    Sudot4,      // __builtin_amdgcn_sudot4 (gfx11 / RDNA3)
-    Sdot4,       // __builtin_amdgcn_sdot4 (gfx9 / RDNA1-2)
-    AsmDot4c,    // inline asm v_dot4c_i32_i8 (experimental / opt-in)
-    KhrDpi,      // cl_khr_integer_dot_product when advertised
-    KhrDpiForce, // force -cl-ext=+cl_khr_integer_dot_product
-    Scalar,      // NO_DPI: broadcast cpm or packed scalar (via issue_mode)
-    Wmma,        // AMD matrix cores: wave32 WMMA iu8 16x16x16 (gfx11 / gfx12), opt-in
-    Dpas,        // Intel XMX: sub-group DPAS i8 8xSGx32 (Xe-HPG SG 8 / Xe2 SG 16), opt-in
-};
-
-/* How to choose backends. Pin* tries that backend then Scalar. */
-enum class Case32OclDotPolicy {
-    Auto,     // vendor-ordered accelerated cascade → Scalar
-    ForceKhr, // KhrDpiForce → Scalar
-    Off,      // Scalar only
-    PinSudot4,
-    PinSdot4,
-    PinAsm,
-    PinKhr,
-    PinWmma, // Wmma only (no fallback): refuses devices other than gfx11xx / gfx12xx
-    PinDpas, // Dpas only (no fallback): refuses devices without the Intel DPAS extension
-};
-
-/* Scalar (no int8 dot) MAC nest, --ocl-cpm-type. Values match the CLI/C API ints. */
-enum class Case32OclCpmType {
-    Auto = 0,  // mad24 on AMD GCN gfx6-8 and Adreno with --ocl-issue auto, otherwise Float
-    Float = 1, // float4 mad into a cpm panel, flushed to int32 every KR
-    Int = 2,   // int4 mul+add straight into acc
-    Mad24 = 3, // scalar mad24 straight into acc; packed pairs on Adreno (CP_OCL_MAD24_PACK)
-};
 
 struct Case32GemmOcl {
     Case32GemmOcl() = default;

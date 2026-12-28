@@ -19,9 +19,15 @@ void cp_opencl_worker_set_platform(int platform_index);
 /* OpenCL hash tile MR (4 or 8) and width (8 or 16) after configure. */
 int cp_opencl_hash_tile_mr(void);
 int cp_opencl_hash_tile_w(void);
-/* OpenCL register tile size. Pass mr<=0 to restore auto (4x8 default, 8x16 on AMD). */
+/* --batch-size as given (0 = not set: the device profile decides) and the batch that
+   cp_opencl_configure_tile_for_worker resolved from it. */
+void cp_opencl_worker_request_macro_batch(int batch);
+int cp_opencl_worker_resolved_macro_batch(void);
+/* The setters below hold flags. A value left at auto comes from the device's row of the defaults
+   table (ocl_device_profile.cpp). */
+/* OpenCL register tile size. Pass mr<=0 to restore auto. */
 void cp_opencl_worker_set_tile(int mr, int nr);
-/* OpenCL macro block MxN (64x64 or 128x128). Pass <=0 to restore default 128x128. */
+/* OpenCL macro block MxN (64x64 or 128x128). Pass <=0 to restore auto. */
 void cp_opencl_worker_set_macro(int macro_m, int macro_n);
 /* OpenCL GEMM issue: 0 = auto (DPI then cpm), 1 = broadcast/cpm, 2 = packed. */
 void cp_opencl_worker_set_issue_mode(int mode);
@@ -29,16 +35,13 @@ void cp_opencl_worker_set_issue_mode(int mode);
 void cp_opencl_worker_set_issue_broadcast(int on);
 /* Dot backend policy: 0=auto, 1=force-khr, 2=off, 3=sudot, 4=sdot4, 5=asm, 6=khr, 7=wmma, 8=dpas. */
 void cp_opencl_worker_set_dot_policy(int policy);
-/* Current GEMM build options (for test harnesses that build their own Case33GemmOcl). */
-void cp_opencl_worker_get_gemm_options(int *dot_policy, int *issue_mode, int *cpm_type,
-                                       int *use_lds, int *platform_filter);
 /* Scalar MAC nest (Case32OclCpmType): 0 = auto (default), 1 = float, 2 = int, 3 = mad24. */
 void cp_opencl_worker_set_cpm_type(int type);
-/* Stage A/B in __local (default off). */
+/* Stage A/B in __local: 1 = on, 0 = off, -1 = auto (off). */
 void cp_opencl_worker_set_use_lds(int on);
-/* Register double-buffered GEMM k-group loop (default off). */
+/* Register double-buffered GEMM k-group loop: 1 = on, 0 = off, -1 = auto. */
 void cp_opencl_worker_set_double_buffer(int on);
-/* Apply tile override or auto-detect for device before kernel build. */
+/* Resolve the settings for the device and apply its tile and macro block, before the kernel build. */
 void cp_opencl_configure_tile(int device_index, int platform_filter);
 /* Same as above using worker platform filter (-1 = all platforms). */
 void cp_opencl_configure_tile_for_worker(int device_index);

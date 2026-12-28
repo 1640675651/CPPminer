@@ -29,28 +29,17 @@ struct Case33GemmOcl {
 
 
 
-    void set_dot_policy(Case32OclDotPolicy mode) { dot_policy_ = mode; }
-    Case32OclDotPolicy dot_policy() const { return dot_policy_; }
+    /* Flags (before init_context); what they leave open comes from the device profile. */
+    void set_request(const OclPearlRequest &req) { request_ = req; }
 
     void set_macro_batch(int batch);
 
     int macro_batch() const { return macro_batch_; }
 
-    /* 0 = auto (DPI on AMD/NVIDIA; broadcast cpm on Intel), 1 = broadcast/cpm, 2 = packed per-C dot4. */
-    void set_issue_mode(int mode);
-    /* Legacy: on → broadcast (1), off → auto (0). */
-    void set_issue_broadcast(int on);
-    /* Scalar (no int8 dot) MAC nest. Auto resolves at build; ignored with packed issue. */
-    void set_cpm_type(Case32OclCpmType type) { cpm_type_ = type; }
     /* True when the adopted kernel is the scalar broadcast/mad24 nest. */
     bool cpm_type_used() const { return cpm_type_used_; }
     /* Resolved nest: "float", "int", "mad24" or "mad24, packed". */
     const char *cpm_type_name() const;
-    /* Stage A/B panels in __local (CASE32_USE_LDS). Default off. */
-    void set_use_lds(int on);
-    bool use_lds() const { return use_lds_; }
-    /* Register double-buffered k-group loop (CASE32_PIPELINE). Default off. */
-    void set_double_buffer(int on);
     /* Constant-64 operands (before init_context; GPU prep only): signal A and B are 64 except one
        dummy row of A that the GEMM never reads; the dot instructions with a sign mode run as u8.
        const64() tells whether it is active. */
@@ -59,7 +48,8 @@ struct Case33GemmOcl {
     /* --align-test only: the caller's host matrices hold bytes in [1, 127] and may run the
        constant-64 kernels without GPU prep. */
     void set_const64_host_operands(bool on) { const64_host_operands_ = on; }
-    bool double_buffer() const { return double_buffer_; }
+    /* One line per setting: value and where it came from (after init_context). */
+    void print_settings() const;
 
 
 
@@ -150,6 +140,9 @@ private:
     void release_pack2_buffers_();
     void release_pack2_kernels_();
 
+    /* Why the packed mad24 loop cannot run with the current settings, "" if it can. */
+    std::string pack2_blocker_() const;
+
     bool run_macro_batch_(int mb_begin, int batch_count, cl_mem tile_xor_out = nullptr);
 
 
@@ -188,12 +181,13 @@ private:
 
     int macro_batch_ = CP_MACRO_BATCH_DEFAULT;
 
-    Case32OclDotPolicy dot_policy_ = Case32OclDotPolicy::Auto;
+    OclPearlRequest request_;
+    OclDeviceProfile profile_;
+    OclPearlSettings settings_; /* resolved in build_kernel_ */
 
-    int issue_mode_ = 0; /* 0=auto, 1=broadcast/cpm, 2=packed */
-
-    Case32OclCpmType cpm_type_ = Case32OclCpmType::Auto;
+    int issue_mode_ = 0; /* 0=auto, 1=broadcast, 2=packed */
     Case32OclCpmType resolved_cpm_type_ = Case32OclCpmType::Float;
+    const char *cpm_source_ = "profile";
     bool cpm_type_used_ = false;
 
     bool use_lds_ = false;
@@ -284,5 +278,9 @@ private:
 
 
 std::string cp_ocl_resolve_kernel_path();
+
+/* The worker's flags and platform filter, for test harnesses that build their own Case33GemmOcl. */
+const OclPearlRequest &cp_opencl_worker_request();
+int cp_opencl_worker_platform();
 
 

@@ -9,7 +9,7 @@ Source layout, backends and modules, and the developer-fee schedule.
 | CPU | `src/cpu/` | Pearl: SIMD GEMM+XOR |
 | CUDA | `src/cuda/` | Pearl fused GEMM+XOR+jackpot using GTX 10 integer dot products or RTX 20–50 INT8 tensor cores; Pearl FP8 native and emulated |
 | Pearl FP8 | `src/pearl_fp8/`, `src/opencl/cp_fp8_ocl.cpp`, `rust/cp-fp8-ffi` | Dense V4 E4M3 GEMM, tile lottery, `PlainProofV4` ([pearl_fp8.md](pearl_fp8.md)) |
-| OpenCL | `src/opencl/` | Pearl: fused GEMM+XOR+jackpot (AMD / generic OpenCL) |
+| OpenCL | `src/opencl/` | Pearl: fused GEMM+XOR+jackpot (AMD / generic OpenCL); device detection and per-GPU defaults in `ocl_device_profile.cpp` |
 | OneDNN | `src/onednn/` | Pearl: Intel GPU gemmstone IGEMM + tile XOR + GPU jackpot |
 | wgpu | `src/pearl/wgpu/` + `rust/cp-pearl-wgpu-ffi` | Pearl: WGSL fused GEMM+XOR+jackpot (Vulkan / DX12 / Metal), optional LDS staging |
 | Hexagon | `src/pearl/hexagon/` (+ DSP library in `dsp/`) | Pearl: Snapdragon cDSP HVX fused GEMM+XOR+jackpot ([README](../src/pearl/hexagon/README.md)) |

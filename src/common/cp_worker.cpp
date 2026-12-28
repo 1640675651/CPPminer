@@ -466,12 +466,15 @@ extern "C" void cp_worker_set_hexagon_fused_jackpot(int on)
 #endif
 }
 
-extern "C" void cp_worker_configure_ocl_tile(int device_index)
+extern "C" int cp_worker_configure_ocl(int device_index, int batch_request)
 {
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
+    cp_opencl_worker_request_macro_batch(batch_request);
     cp_opencl_configure_tile_for_worker(device_index);
+    return cp_opencl_worker_resolved_macro_batch();
 #else
     (void)device_index;
+    return batch_request;
 #endif
 }
 

@@ -86,8 +86,9 @@ void cp_worker_intel_npu_launch_shape(int* rows, int* cols);
 void cp_worker_set_intel_npu_fused_jackpot(int on);
 /* hexagon-only: --fused-jackpot, the jackpot on the DSP instead of the host. */
 void cp_worker_set_hexagon_fused_jackpot(int on);
-/* OpenCL-only: resolve tile size for device before init or align tests. */
-void cp_worker_configure_ocl_tile(int device_index);
+/* OpenCL-only: resolve the device's tile and launch batch before init. batch_request is --batch-size,
+ * 0 = not set; returns the batch to use. */
+int cp_worker_configure_ocl(int device_index, int batch_request);
 
 void cp_worker_apply_backend_defaults(void);
 int cp_worker_uses_contiguous_tiles(void);

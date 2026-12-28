@@ -95,6 +95,9 @@ if(BUILD_TESTING AND NOT CP_CUDA_BACKEND_ONLY)
     add_executable(cp_fee_test tests/cp_fee_test.cpp src/common/cp_fee.cpp)
     target_include_directories(cp_fee_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME cp_fee COMMAND cp_fee_test)
+    add_executable(cp_ocl_profile_test tests/cp_ocl_profile_test.cpp src/opencl/ocl_device_profile.cpp)
+    target_include_directories(cp_ocl_profile_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/opencl)
+    add_test(NAME cp_ocl_profile COMMAND cp_ocl_profile_test)
 endif()
 if(CP_ENABLE_CUDA AND CP_CUDA_BACKEND)
     set(CMAKE_CUDA_STANDARD 17)
@@ -545,6 +548,7 @@ if(CP_ENABLE_OPENCL OR CP_ENABLE_ONEDNN)
             src/opencl/cp_ocl_prep_profile.cpp
             src/opencl/case32_prepack.cpp
             src/opencl/case32_layout.cpp
+            src/opencl/ocl_device_profile.cpp
             src/opencl/opencl_context.cpp
             src/qpow/opencl/cp_qpow_opencl_worker.cpp
         )
@@ -618,6 +622,7 @@ if(CP_ENABLE_ONEDNN)
         list(APPEND CP_SOURCES
             src/opencl/case33_ocl_prep.cpp
             src/opencl/case32_layout.cpp
+            src/opencl/ocl_device_profile.cpp
             src/opencl/opencl_context.cpp)
     endif()
     list(APPEND CP_INCLUDE_DIRS
@@ -1018,7 +1023,7 @@ if((CP_ENABLE_CUDA OR CP_ENABLE_OPENCL OR CP_ENABLE_ONEDNN OR CP_ENABLE_CPU) AND
                 COMMENT "Copy FP8 OpenCL kernels next to cppminer")
             if(BUILD_TESTING)
                 add_executable(cp_fp8_ocl_test tests/cp_fp8_ocl_test.cpp src/pearl_fp8/pearl_fp8_ref.cpp
-                    src/opencl/cp_fp8_ocl.cpp src/opencl/opencl_context.cpp ${CP_BLAKE3_SOURCES})
+                    src/opencl/cp_fp8_ocl.cpp src/opencl/ocl_device_profile.cpp src/opencl/opencl_context.cpp ${CP_BLAKE3_SOURCES})
                 target_include_directories(cp_fp8_ocl_test PRIVATE ${CP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/include
                     ${CMAKE_SOURCE_DIR}/src/pearl_fp8 ${CMAKE_SOURCE_DIR}/src/opencl ${CMAKE_SOURCE_DIR}/tests)
                 target_compile_definitions(cp_fp8_ocl_test PRIVATE BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2

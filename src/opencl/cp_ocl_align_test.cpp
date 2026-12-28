@@ -379,13 +379,6 @@ static int run_gemm_align_test(int device_index, bool const64) {
     const int K = K_DIM;
 
     cp_opencl_configure_tile_for_worker(device_index);
-    int dot_policy = 0;
-    int issue_mode = 0;
-    int cpm_type = 0;
-    int use_lds = 0;
-    int platform_filter = -1;
-    cp_opencl_worker_get_gemm_options(&dot_policy, &issue_mode, &cpm_type, &use_lds,
-                                      &platform_filter);
 
     printf("[align-test] OpenCL GEMM milestone words vs CPU: M=%d N=%d K=%d hash tile %dx%d, %s\n",
            M, N, K, case32::hash_tile_mr(), case32::hash_tile_nr(),
@@ -393,18 +386,16 @@ static int run_gemm_align_test(int device_index, bool const64) {
     fflush(stdout);
 
     Case33GemmOcl gemm;
-    gemm.set_dot_policy(static_cast<Case32OclDotPolicy>(dot_policy));
-    gemm.set_issue_mode(issue_mode);
-    gemm.set_cpm_type(static_cast<Case32OclCpmType>(cpm_type));
-    gemm.set_use_lds(use_lds);
+    gemm.set_request(cp_opencl_worker_request());
     gemm.set_const64(const64);
     gemm.set_const64_host_operands(const64);
-    if (!gemm.init_context(cp_ocl_resolve_kernel_path().c_str(), device_index, platform_filter,
-                           false)) {
+    if (!gemm.init_context(cp_ocl_resolve_kernel_path().c_str(), device_index,
+                           cp_opencl_worker_platform(), false)) {
         fprintf(stderr, "[align-test] OpenCL GEMM init failed\n");
         return -1;
     }
     printf("[align-test] GEMM kernel: %s\n", gemm.dpi_status());
+    gemm.print_settings();
     fflush(stdout);
 
     std::vector<int8_t> a(static_cast<size_t>(M) * static_cast<size_t>(K));

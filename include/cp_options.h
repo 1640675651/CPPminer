@@ -61,8 +61,8 @@ struct CpOptions {
     int ocl_issue_mode = 0; /* 0=auto, 1=broadcast, 2=packed */
     int ocl_dot_policy = 0; /* Case32OclDotPolicy */
     int ocl_cpm_type = 0; /* Case32OclCpmType: 0=auto, 1=float, 2=int, 3=mad24 */
-    int ocl_lds = 0;
-    int ocl_double_buff = 0;
+    int ocl_lds = -1;         /* -1 = unset, 0 = off, 1 = on */
+    int ocl_double_buff = -1; /* -1 = unset: the device profile decides */
     int ocl_throttle = 0; /* cl_khr_throttle_hints: 0 = off, 1 = high, 2 = med, 3 = low */
     int wgpu_lds = -1;
     int wgpu_tile_mr = 0;

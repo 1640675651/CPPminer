@@ -53,54 +53,10 @@ static int g_device_index = 0;
 static int g_platform_filter = -1;
 static int g_context_ready = 0;
 static int g_macro_batch = CP_MACRO_BATCH_DEFAULT;
-static int g_tile_mr = 0;
-static int g_tile_nr = 0;
-static int g_macro_m = 0;
-static int g_macro_n = 0;
+static int g_resolved_macro_batch = CP_MACRO_BATCH_DEFAULT;
+static OclPearlRequest g_request; /* flags; unset fields follow the device profile */
 static int g_hash_tile_mr = 8;
 static int g_hash_tile_w = 8;
-static int g_issue_mode = 0; /* 0=auto, 1=broadcast/cpm, 2=packed */
-static int g_dot_policy = 0; /* matches Case32OclDotPolicy */
-static int g_cpm_type = 0; /* Case32OclCpmType */
-static int g_use_lds = 0;
-static int g_double_buffer = 0;
-
-namespace {
-
-bool string_contains_ci(const char *haystack, const char *needle) {
-    if (!haystack || !needle || !needle[0]) {
-        return false;
-    }
-    for (const char *p = haystack; *p; ++p) {
-        const char *h = p;
-        const char *n = needle;
-        while (*h && *n &&
-               (static_cast<unsigned char>(*h) == static_cast<unsigned char>(*n) ||
-                static_cast<unsigned char>(*h) + 32u == static_cast<unsigned char>(*n) ||
-                static_cast<unsigned char>(*h) == static_cast<unsigned char>(*n) + 32u)) {
-            ++h;
-            ++n;
-        }
-        if (!*n) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool ocl_device_is_amd(const OclDeviceInfo &dev) {
-    if (string_contains_ci(dev.vendor_name.c_str(), "advanced micro devices") ||
-        string_contains_ci(dev.vendor_name.c_str(), "amd")) {
-        return true;
-    }
-    if (string_contains_ci(dev.platform_name.c_str(), "amd")) {
-        return true;
-    }
-    return string_contains_ci(dev.device_name.c_str(), "radeon") ||
-           string_contains_ci(dev.device_name.c_str(), "gfx");
-}
-
-} /* namespace */
 
 static int zero_b_cache_matches(const uint8_t job_key[32], int m, int n, int cpu_prep) {
     return g_zero_b.ready && g_zero_b.m == m && g_zero_b.n == n &&
@@ -285,128 +241,72 @@ extern "C" void cp_opencl_worker_set_platform(int platform_index) {
 }
 
 extern "C" void cp_opencl_worker_set_tile(int mr, int nr) {
-    if (mr <= 0 || nr <= 0) {
-        g_tile_mr = 0;
-        g_tile_nr = 0;
-        return;
-    }
-    g_tile_mr = mr;
-    g_tile_nr = nr;
+    const bool set = mr > 0 && nr > 0;
+    g_request.tile_mr = set ? mr : 0;
+    g_request.tile_nr = set ? nr : 0;
 }
 
 extern "C" void cp_opencl_worker_set_macro(int macro_m, int macro_n) {
-    if (macro_m <= 0 || macro_n <= 0) {
-        g_macro_m = 0;
-        g_macro_n = 0;
-        return;
-    }
-    g_macro_m = macro_m;
-    g_macro_n = macro_n;
+    const bool set = macro_m > 0 && macro_n > 0;
+    g_request.macro_m = set ? macro_m : 0;
+    g_request.macro_n = set ? macro_n : 0;
 }
 
 extern "C" void cp_opencl_worker_set_issue_mode(int mode) {
-    if (mode < 0) {
-        mode = 0;
-    }
-    if (mode > 2) {
-        mode = 2;
-    }
-    g_issue_mode = mode;
+    g_request.issue_mode = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
 }
 
 extern "C" void cp_opencl_worker_set_issue_broadcast(int on) {
-    g_issue_mode = on ? 1 : 0;
+    g_request.issue_mode = on ? 1 : 0;
 }
 
 extern "C" void cp_opencl_worker_set_dot_policy(int policy) {
-    if (policy < 0) {
-        policy = 0;
-    }
-    if (policy > 8) {
-        policy = 0;
-    }
-    g_dot_policy = policy;
-}
-
-extern "C" void cp_opencl_worker_get_gemm_options(int *dot_policy, int *issue_mode,
-                                                  int *cpm_type, int *use_lds,
-                                                  int *platform_filter) {
-    if (dot_policy) {
-        *dot_policy = g_dot_policy;
-    }
-    if (issue_mode) {
-        *issue_mode = g_issue_mode;
-    }
-    if (cpm_type) {
-        *cpm_type = g_cpm_type;
-    }
-    if (use_lds) {
-        *use_lds = g_use_lds;
-    }
-    if (platform_filter) {
-        *platform_filter = g_platform_filter;
-    }
+    g_request.dot_policy =
+            static_cast<Case32OclDotPolicy>(policy < 0 || policy > 8 ? 0 : policy);
 }
 
 extern "C" void cp_opencl_worker_set_cpm_type(int type) {
-    g_cpm_type = (type >= 0 && type <= 3) ? type : 0;
+    g_request.cpm = static_cast<Case32OclCpmType>(type < 0 || type > 3 ? 0 : type);
 }
 
 extern "C" void cp_opencl_worker_set_use_lds(int on) {
-    g_use_lds = on ? 1 : 0;
+    g_request.use_lds = on < 0 ? -1 : (on ? 1 : 0);
 }
 
 extern "C" void cp_opencl_worker_set_double_buffer(int on) {
-    g_double_buffer = on ? 1 : 0;
+    g_request.double_buffer = on < 0 ? -1 : (on ? 1 : 0);
 }
 
-extern "C" void cp_opencl_configure_tile(int device_index, int platform_filter) {
-    int tile_mr = 4;
-    int tile_nr = 8;
-    const char *source = "default 4x8";
-    const int macro_m = g_macro_m;
-    const int macro_n = g_macro_n;
+extern "C" void cp_opencl_worker_request_macro_batch(int batch) {
+    g_request.macro_batch = batch > 0 ? batch : 0;
+}
 
-    if (g_tile_mr > 0 && g_tile_nr > 0) {
-        if (!case32::configure(g_tile_mr, g_tile_nr, macro_m, macro_n)) {
-            fprintf(stderr, "[ocl] --ocl-tile %dx%d / macro %dx%d invalid; using 4x8\n",
-                    g_tile_mr, g_tile_nr, macro_m > 0 ? macro_m : 0,
-                    macro_n > 0 ? macro_n : 0);
-            tile_mr = 4;
-            tile_nr = 8;
-            source = "invalid CLI, using 4x8";
-            case32::configure(tile_mr, tile_nr, 0, 0);
-        } else {
-            tile_mr = g_tile_mr;
-            tile_nr = g_tile_nr;
-            source = "CLI override";
-        }
-    } else if (g_dot_policy == static_cast<int>(Case32OclDotPolicy::PinDpas)) {
-        /* Intel XMX (DPAS) works on the 8x16 hash tile only. Opt-in for now: the Intel
-           auto default stays 4x8 + KHR dot until the DPAS layout self-test has passed on
-           Xe-HPG and Xe2 hardware. */
-        tile_mr = PP_HASH_H;
-        tile_nr = 16;
-        source = "--ocl-dot dpas auto 8x16";
-        if (!case32::configure(tile_mr, tile_nr, macro_m, macro_n)) {
+extern "C" int cp_opencl_worker_resolved_macro_batch(void) { return g_resolved_macro_batch; }
+
+const OclPearlRequest &cp_opencl_worker_request() { return g_request; }
+int cp_opencl_worker_platform() { return g_platform_filter; }
+
+extern "C" void cp_opencl_configure_tile(int device_index, int platform_filter) {
+    const std::vector<OclDeviceInfo> devices = OpenClContext::enumerate_devices(platform_filter);
+    OclDeviceProfile profile;
+    if (device_index >= 0 && device_index < static_cast<int>(devices.size())) {
+        const OclDeviceInfo &dev = devices[static_cast<size_t>(device_index)];
+        profile = ocl_make_profile(dev.vendor_name, dev.platform_name, dev.device_name,
+                                   dev.integer_dot_product);
+    }
+    const OclPearlSettings s = ocl_resolve_pearl(profile, g_request);
+    g_resolved_macro_batch = s.macro_batch.value;
+
+    const char *source = s.tile_mr.source;
+    if (!case32::configure(s.tile_mr.value, s.tile_nr.value, s.macro_m.value, s.macro_n.value)) {
+        if (g_request.tile_mr <= 0) {
             fprintf(stderr, "[ocl] hash tile / macro configure failed\n");
             return;
         }
-    } else {
-        const std::vector<OclDeviceInfo> devices =
-                OpenClContext::enumerate_devices(platform_filter);
-        if (device_index >= 0 && device_index < static_cast<int>(devices.size())) {
-            const OclDeviceInfo &dev = devices[static_cast<size_t>(device_index)];
-            if (ocl_device_is_amd(dev)) {
-                tile_nr = 16;
-                tile_mr = PP_HASH_H;
-                source = "AMD GPU auto 8x16";
-            }
-        }
-        if (!case32::configure(tile_mr, tile_nr, macro_m, macro_n)) {
-            fprintf(stderr, "[ocl] hash tile / macro configure failed\n");
-            return;
-        }
+        fprintf(stderr, "[ocl] --ocl-tile %dx%d / macro %dx%d invalid; using 4x8\n",
+                s.tile_mr.value, s.tile_nr.value, s.macro_m.value, s.macro_n.value);
+        source = "invalid --ocl-tile, using 4x8";
+        case32::configure(4, 8, 0, 0);
     }
 
     g_hash_tile_mr = case32::hash_tile_mr();
@@ -493,11 +393,7 @@ extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
 
     const std::string kernel_path = cp_ocl_resolve_kernel_path();
     g_gemm.set_macro_batch(g_macro_batch);
-    g_gemm.set_issue_mode(g_issue_mode);
-    g_gemm.set_dot_policy(static_cast<Case32OclDotPolicy>(g_dot_policy));
-    g_gemm.set_cpm_type(static_cast<Case32OclCpmType>(g_cpm_type));
-    g_gemm.set_use_lds(g_use_lds);
-    g_gemm.set_double_buffer(g_double_buffer);
+    g_gemm.set_request(g_request);
     cp_opencl_configure_tile(g_device_index, g_platform_filter);
     /* CP_OCL_CONST64=0: zero B and row pokes of the scanned A (the pre-2026-11-15 operands). */
     {
@@ -519,32 +415,12 @@ extern "C" void cp_opencl_worker_init(int *devices, int ndev) {
     printf("[ocl] max work-group size: %zu\n", g_gemm.max_work_group_size());
     printf("[ocl] %s\n", g_gemm.backend());
     printf("[ocl] %s\n", g_gemm.dpi_status());
-    if (g_issue_mode == 0 && g_gemm.integer_dot_product_hw() == 0 &&
+    if (g_request.issue_mode == 0 && g_gemm.integer_dot_product_hw() == 0 &&
         g_gemm.integer_dot_product()) {
         printf("[ocl] note: DPI reports software path on this device; Intel OpenCL "
                "dot_acc_sat may not beat cpm. Try --backend onednn for Intel GPU perf.\n");
     }
-    if (g_issue_mode == 1) {
-        printf("[ocl] issue: broadcast (--ocl-issue broadcast)\n");
-    } else if (g_issue_mode == 2) {
-        printf("[ocl] issue: packed (--ocl-issue packed)\n");
-    }
-    if (g_gemm.cpm_type_used()) {
-        printf("[ocl] cpm type: %s (%s)\n", g_gemm.cpm_type_name(),
-               g_cpm_type == 0 ? "auto" : "--ocl-cpm-type");
-    } else if (g_cpm_type != 0) {
-        fprintf(stderr,
-                "[ocl] warning: --ocl-cpm-type ignored: %s\n",
-                g_issue_mode == 2 ? "--ocl-issue packed uses per-element dot4"
-                                  : "an int8 dot backend is in use (scalar nest not built)");
-    }
-    printf("[ocl] LDS staging: %s (--ocl-lds %s)\n", g_use_lds ? "on" : "off",
-           g_use_lds ? "on" : "off");
-    printf("[ocl] register double buffer: %s (--ocl-double-buff %s)%s\n",
-           g_double_buffer ? "on" : "off", g_double_buffer ? "on" : "off",
-           g_double_buffer && g_use_lds ? "; not used with --ocl-lds on" : "");
-    printf("[ocl] macro batch: %d blocks (%d hash tiles/launch)\n", g_gemm.macro_batch(),
-           g_gemm.macro_batch() * case32::hash_tiles_per_macro());
+    g_gemm.print_settings();
     if (g_cpu_matrix_gen) {
         printf("[ocl] host matrix prep (--cpu-gen)\n");
     } else if (g_gemm.const64()) {

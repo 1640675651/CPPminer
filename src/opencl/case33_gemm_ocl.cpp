@@ -128,152 +128,10 @@ const char *dot_kind_short(Case32OclDotBackend b, int issue_mode, bool cpm_int) 
     return "clblast cpm";
 }
 
-/* WMMA generation from the AMD device name ("gfx1103", "gfx1201", ROCm may append
-   ":xnack-" etc.): 11 for gfx11xx (RDNA3), 12 for gfx12xx (RDNA4), else 0. */
-int amd_wmma_arch(const std::string &device_name) {
-    const size_t pos = device_name.find("gfx");
-    if (pos == std::string::npos) {
-        return 0;
-    }
-    std::string digits;
-    for (size_t i = pos + 3; i < device_name.size(); ++i) {
-        const char c = device_name[i];
-        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-            digits += c;
-        } else {
-            break;
-        }
-    }
-    if (digits.size() != 4) {
-        return 0;
-    }
-    if (digits.compare(0, 2, "11") == 0) {
-        return 11;
-    }
-    if (digits.compare(0, 2, "12") == 0) {
-        return 12;
-    }
-    return 0;
-}
-
-/* AMD GCN up to gfx8 (no int8 dot instructions at all): ROCm/PAL report "gfx803",
-   the Windows driver and Mesa report the chip name ("Ellesmere", "polaris10", ...). */
-bool amd_gcn_pre_gfx9(const std::string &device_name) {
-    std::string n = device_name;
-    for (char &c : n) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    const size_t pos = n.find("gfx");
-    if (pos != std::string::npos && pos + 3 < n.size()) {
-        /* Three digits after "gfx" starting with 6..8: gfx6xx-gfx8xx. */
-        const size_t end = n.find_first_not_of("0123456789abcdef", pos + 3);
-        const size_t ndig = (end == std::string::npos ? n.size() : end) - (pos + 3);
-        const char d = n[pos + 3];
-        return ndig == 3 && d >= '6' && d <= '8';
-    }
-    static const char *const kChips[] = {
-            "polaris", "ellesmere", "baffin", "lexa", "fiji", "tonga", "iceland",
-            "topaz", "carrizo", "stoney", "hawaii", "bonaire", "tahiti", "pitcairn",
-            "capeverde", "cape verde", "oland", "hainan", "kalindi", "mullins", "spectre",
-            "spooky", "kaveri", "kabini", "vegam"};
-    for (const char *chip : kChips) {
-        if (n.find(chip) != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Build ordered candidate list. issue_mode==1 (broadcast) is handled by caller. */
-std::vector<Case32OclDotBackend> select_dot_backends(Case32OclDotPolicy policy, bool vendor_amd,
-                                                     bool has_khr, int wmma_arch) {
-    using B = Case32OclDotBackend;
-    std::vector<B> out;
-
-    auto push_unique = [&](B b) {
-        for (B x : out) {
-            if (x == b) {
-                return;
-            }
-        }
-        out.push_back(b);
-    };
-    auto finish_with_scalar = [&]() {
-        push_unique(B::Scalar);
-        return out;
-    };
-
-    switch (policy) {
-    case Case32OclDotPolicy::Off:
-        return finish_with_scalar();
-    case Case32OclDotPolicy::ForceKhr:
-        push_unique(B::KhrDpiForce);
-        return finish_with_scalar();
-    case Case32OclDotPolicy::PinSudot4:
-        push_unique(B::Sudot4);
-        return finish_with_scalar();
-    case Case32OclDotPolicy::PinSdot4:
-        push_unique(B::Sdot4);
-        return finish_with_scalar();
-    case Case32OclDotPolicy::PinAsm:
-        push_unique(B::AsmDot4c);
-        return finish_with_scalar();
-    case Case32OclDotPolicy::PinKhr:
-        if (has_khr) {
-            push_unique(B::KhrDpi);
-        }
-        return finish_with_scalar();
-    case Case32OclDotPolicy::PinWmma:
-        /* No scalar fallback: a silent ~50x slower kernel would hide the failure. */
-        push_unique(B::Wmma);
-        return out;
-    case Case32OclDotPolicy::PinDpas:
-        /* Same: no scalar fallback behind an explicit --ocl-dot dpas. */
-        push_unique(B::Dpas);
-        return out;
-    case Case32OclDotPolicy::Auto:
-    default:
-        /* AMD: WMMA on gfx11 (RDNA3: ~1.7x sudot4 on a 780M, verified bit-exact) and
-         * gfx12 (RDNA4: lane layout checked by a self-test at start-up, see build_kernel_)
-         * → sudot4 (RDNA3/4) → sdot4 (GFX9/RDNA2) → KHR if advertised → scalar.
-         * WMMA refuses non-8x16 tiles / LDS staging, so those configurations fall
-         * through to sudot4.
-         * Intel/NVIDIA/other: KHR if advertised → scalar. Intel XMX (DPAS) stays
-         * opt-in (--ocl-dot dpas, which also switches the auto tile to 8x16) until its
-         * lane layout is confirmed on hardware (CP_OCL_DPAS_SELFTEST=1).
-         * Asm stays opt-in via PinAsm only. */
-        if (vendor_amd) {
-            if (wmma_arch == 11 || wmma_arch == 12) {
-                push_unique(B::Wmma);
-            }
-            push_unique(B::Sudot4);
-            push_unique(B::Sdot4);
-        }
-        if (has_khr) {
-            push_unique(B::KhrDpi);
-        }
-        return finish_with_scalar();
-    }
-}
-
 } // namespace
 
 void Case33GemmOcl::set_macro_batch(int batch) {
     macro_batch_ = clamp_macro_batch(batch);
-}
-
-void Case33GemmOcl::set_issue_mode(int mode) {
-    if (mode < 0) {
-        mode = 0;
-    }
-    if (mode > 2) {
-        mode = 2;
-    }
-    issue_mode_ = mode;
-}
-
-void Case33GemmOcl::set_issue_broadcast(int on) {
-    issue_mode_ = on ? 1 : 0;
 }
 
 const char *Case33GemmOcl::cpm_type_name() const {
@@ -394,14 +252,6 @@ bool Case33GemmOcl::ensure_msg_buf_() {
     return msg_buf_ != nullptr;
 }
 
-void Case33GemmOcl::set_use_lds(int on) {
-    use_lds_ = on != 0;
-}
-
-void Case33GemmOcl::set_double_buffer(int on) {
-    double_buffer_ = on != 0;
-}
-
 Case33GemmOcl::~Case33GemmOcl() {
     release_pack2_buffers_();
     release_pack2_kernels_();
@@ -447,7 +297,110 @@ Case33GemmOcl::~Case33GemmOcl() {
     }
 }
 
+/* The packed loop is exact only with constant-64 operands and exists for one launch shape. */
+std::string Case33GemmOcl::pack2_blocker_() const {
+    if (!const64_) {
+        return "needs constant-64 operands (no --cpu-gen, no CP_OCL_CONST64=0)";
+    }
+    if (issue_mode_ != 0) {
+        return "needs --ocl-issue auto";
+    }
+    if (use_lds_) {
+        return "needs --ocl-lds off";
+    }
+    if (double_buffer_) {
+        return "needs --ocl-double-buff off";
+    }
+    if (reqd_wg_size_ <= 0) {
+        return "a " + std::to_string(case32::kMR) + "x" + std::to_string(case32::kNR) +
+               " tile in a " + std::to_string(case32::kMacroM) + "x" +
+               std::to_string(case32::kMacroN) + " macro block needs " +
+               std::to_string(case32::kMacroWorkItems) + " work-items, this GPU allows " +
+               std::to_string(ocl_.max_work_group_size) +
+               "; use --ocl-macro 64x64 or a larger --ocl-tile";
+    }
+    if (case32::wi_row_major() || case32::kNR != case32::hash_tile_nr() || case32::kMR < 4 ||
+        case32::kNR < 8) {
+        return "needs a 4x8, 8x8 or 8x16 --ocl-tile";
+    }
+    return "";
+}
+
+void Case33GemmOcl::print_settings() const {
+    auto line = [](const char *name, const std::string &value, const char *source) {
+        std::printf("[ocl]   %-14s %-34s %s\n", name, value.c_str(), source);
+    };
+    auto on_off = [](bool on) { return std::string(on ? "on" : "off"); };
+    const OclPearlSettings &s = settings_;
+    std::printf("[ocl] device profile: %s\n", ocl_pearl_defaults(profile_.gpu).name);
+    std::printf("[ocl] settings, and where each one comes from:\n");
+    /* The tile was applied before the context existed; an invalid flag fell back there. */
+    const bool tile_ok = case32::kMR == s.tile_mr.value && case32::kNR == s.tile_nr.value;
+    const bool macro_ok = case32::kMacroM == s.macro_m.value && case32::kMacroN == s.macro_n.value;
+    line("tile", std::to_string(case32::kMR) + "x" + std::to_string(case32::kNR),
+         tile_ok ? s.tile_mr.source : "fallback (invalid flag)");
+    line("macro block", std::to_string(case32::kMacroM) + "x" + std::to_string(case32::kMacroN),
+         macro_ok ? s.macro_m.source : "fallback (invalid flag)");
+    line("batch",
+         std::to_string(macro_batch_) + " blocks (" +
+                 std::to_string(macro_batch_ * case32::hash_tiles_per_macro()) + " hash tiles)",
+         macro_batch_ == s.macro_batch.value ? s.macro_batch.source : "--batch-size");
+    /* An int8 dot backend was on the list, but none of them built. */
+    const bool dot_fell_back = !using_gcn_ && adopted_backend_ == Case32OclDotBackend::Scalar &&
+                               !s.dot.value.empty() &&
+                               s.dot.value.front() != Case32OclDotBackend::Scalar;
+    const std::string dot_source =
+            dot_fell_back ? std::string("fallback (") + s.dot.source + " choice unavailable)"
+                          : std::string(s.dot.source);
+    line("dot",
+         using_gcn_ ? "none"
+                    : dot_kind_short(adopted_backend_, issue_mode_,
+                                     resolved_cpm_type_ == Case32OclCpmType::Int),
+         dot_source.c_str());
+    if (issue_mode_ != 0) {
+        line("issue", issue_mode_ == 1 ? "broadcast" : "packed", "--ocl-issue");
+    }
+    if (cpm_type_used_) {
+        line("no-dot loop", cpm_type_name(), cpm_source_);
+        if (pack2_active_) {
+            line("mad24 packing", pack2_image_ ? "on, image reads" : "on, buffer reads",
+                 s.mad24_pack.source);
+        } else if (s.mad24_pack.value) {
+            std::string why = pack2_blocker_();
+            if (why.empty()) {
+                why = resolved_cpm_type_ != Case32OclCpmType::Mad24 ? "needs --ocl-cpm-type mad24"
+                                                                   : "kernel build failed";
+            }
+            line("mad24 packing", "off: " + why, "");
+        } else if (request_.env_mad24_pack == 0) {
+            line("mad24 packing", "off", s.mad24_pack.source);
+        }
+    } else if (request_.cpm != Case32OclCpmType::Auto) {
+        std::fprintf(stderr, "[ocl] warning: --ocl-cpm-type ignored: %s\n",
+                     issue_mode_ == 2 ? "--ocl-issue packed uses per-element dot4"
+                                      : "an int8 dot backend is in use (scalar nest not built)");
+    }
+    if (adopted_backend_ == Case32OclDotBackend::Wmma) {
+        line("double buffer", on_off(wmma_pipeline_ != 0) + " (matrix cores)",
+             s.wmma_pipeline.source);
+    } else {
+        line("double buffer",
+             on_off(double_buffer_) + (double_buffer_ && use_lds_ ? ", unused with --ocl-lds on" : ""),
+             s.double_buffer.source);
+    }
+    line("LDS staging", on_off(use_lds_), s.use_lds.source);
+    std::fflush(stdout);
+}
+
 bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
+    ocl_read_env(&request_);
+    profile_ = ocl_make_profile(ocl_.vendor_name, ocl_.platform_name, ocl_.device_name,
+                                ocl_.has_integer_dot_product);
+    settings_ = ocl_resolve_pearl(profile_, request_);
+    issue_mode_ = request_.issue_mode;
+    use_lds_ = settings_.use_lds.value;
+    double_buffer_ = settings_.double_buffer.value;
+
     auto with_cl_std = [](std::string opts, const char *ver) {
         const std::string needle = "-cl-std=CL1.2";
         const size_t pos = opts.find(needle);
@@ -491,7 +444,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             wmma_emu = (v == 11 || v == 12) ? v : 0;
         }
         if (use_wmma) {
-            wmma_arch_ = wmma_emu ? wmma_emu : amd_wmma_arch(ocl_.device_name);
+            wmma_arch_ = wmma_emu ? wmma_emu : profile_.wmma_arch();
             if (wmma_arch_ == 0) {
                 std::snprintf(dpi_status_, sizeof(dpi_status_),
                               "%s: refused on '%s' (needs gfx11xx or gfx12xx)", label,
@@ -593,14 +546,14 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         if (use_wmma) {
             build_opts += " -DCASE32_WMMA=" + std::to_string(wmma_arch_);
             build_opts += " -DCASE32_WMMA_G12_KSPLIT=" + std::to_string(wmma_g12_ksplit_);
-            const char *pipe = std::getenv("CP_OCL_WMMA_PIPELINE");
-            /* Register double buffer of the step operands: on for gfx11 (+5-8% on gfx1103, same
-               VGPRs), off for gfx12 (R9700: 88.5 vs 70.9 TMAC/s without it; the fully unrolled
-               pipelined k loop spills). CP_OCL_WMMA_PIPELINE=0/1 overrides. */
-            wmma_pipeline_ = wmma_arch_ == 12 ? 0 : 1;
-            if (pipe && pipe[0]) {
-                wmma_pipeline_ = std::atoi(pipe) != 0 ? 1 : 0;
-            }
+            /* The emulated arch (CP_OCL_WMMA_EMU) has its own default, not this device's. */
+            const OclGpuClass arch_class =
+                    wmma_arch_ == 12 ? OclGpuClass::AmdGfx12 : OclGpuClass::AmdGfx11;
+            wmma_pipeline_ = (request_.env_wmma_pipeline >= 0
+                                      ? settings_.wmma_pipeline.value
+                                      : ocl_pearl_defaults(arch_class).wmma_pipeline)
+                                     ? 1
+                                     : 0;
             build_opts += " -DCASE32_WMMA_PIPELINE=" + std::to_string(wmma_pipeline_);
             if (wmma_wave_n_ != 64) {
                 build_opts += " -DCASE32_WMMA_WAVE_COLS=" + std::to_string(wmma_wave_n_);
@@ -713,7 +666,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
             /* Intel NEO: CL1.2 advertises KHR DPI but dot_acc_sat(char4) needs CL3.0.
              * Kernel uses __opencl_c_integer_dot_product_input_4x8bit only (no packed API). */
             if (ocl_.has_integer_dot_product &&
-                ocl_.vendor_name.find("Intel") != std::string::npos) {
+                profile_.vendor == OclVendor::Intel) {
                 const std::string cl30_opts =
                         with_cl_std(build_opts, "CL3.0") + " -DCASE32_FORCE_DPI=1";
                 if (ocl_.build_program_from_file(kernel_cl_path, cl30_opts.c_str(), true)) {
@@ -769,7 +722,7 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
            of the compiler log. CP_OCL_BUILD_LOG=1 shows the full log. */
         const char *show_log = std::getenv("CP_OCL_BUILD_LOG");
         const bool probe_quiet = (use_sudot || use_builtin || use_asm) &&
-                                 dot_policy_ == Case32OclDotPolicy::Auto &&
+                                 request_.dot_policy == Case32OclDotPolicy::Auto &&
                                  !(show_log && show_log[0] && std::atoi(show_log) != 0);
         if (!ocl_.safe_build_program_from_file(kernel_cl_path, build_opts.c_str(), probe_quiet)) {
             std::snprintf(dpi_status_, sizeof(dpi_status_), "%s: BUILD FAILED", label);
@@ -797,25 +750,10 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         return adopt_kernel(label);
     };
 
-    const bool vendor_is_amd = ocl_.vendor_name.find("AMD") != std::string::npos ||
-                               ocl_.vendor_name.find("Advanced Micro") != std::string::npos;
-
-    /* --ocl-cpm-type auto: GCN gfx6-8 have no int8 dot instructions, so the build falls
-       through to the scalar backend; there use the direct mad24 nest (the float cpm panel
-       spills on gfx803). Only with --ocl-issue auto; broadcast keeps the float panel.
-       CP_OCL_GCN=1/0 overrides the GCN detection. */
-    const bool is_adreno = ocl_.device_name.find("Adreno") != std::string::npos;
-    resolved_cpm_type_ = cpm_type_;
-    if (cpm_type_ == Case32OclCpmType::Auto) {
-        bool gcn_auto = vendor_is_amd && amd_gcn_pre_gfx9(ocl_.device_name);
-        if (const char *g = std::getenv("CP_OCL_GCN")) {
-            if (g[0]) {
-                gcn_auto = std::atoi(g) != 0;
-            }
-        }
-        resolved_cpm_type_ = (gcn_auto && issue_mode_ == 0) ? Case32OclCpmType::Mad24
-                                                            : Case32OclCpmType::Float;
-    } else if (cpm_type_ == Case32OclCpmType::Mad24 && !vendor_is_amd && !is_adreno) {
+    resolved_cpm_type_ = settings_.cpm.value;
+    cpm_source_ = settings_.cpm.source;
+    if (request_.cpm == Case32OclCpmType::Mad24 && profile_.vendor != OclVendor::Amd &&
+        profile_.gpu != OclGpuClass::Adreno) {
         std::fprintf(stderr, "[ocl] note: --ocl-cpm-type mad24 is only native on AMD; "
                              "it may be slower than float or int on this device\n");
     }
@@ -830,31 +768,16 @@ bool Case33GemmOcl::build_kernel_(const char *kernel_cl_path) {
         reqd_wg_size_ = case32::kMacroWorkItems;
     }
 
-    /* Packed mad24 (CASE32_MAD24X2, two MACs per mad24): exact only with constant-64 operands, so
-       every other operand mode keeps the one-value loops. On by default for Adreno, where
-       --ocl-cpm-type auto then means mad24; CP_OCL_MAD24_PACK=1/0 turns it on or off for any GPU
-       running the mad24 loop, CP_OCL_MAD24_IMAGE=1/0 selects image or buffer reads. */
-    auto env_flag = [](const char *name, bool def) {
-        const char *v = std::getenv(name);
-        return (v && v[0]) ? std::atoi(v) != 0 : def;
-    };
-    pack2_ = env_flag("CP_OCL_MAD24_PACK", is_adreno) && const64_ && issue_mode_ == 0 &&
-             !use_lds_ && !double_buffer_ && reqd_wg_size_ > 0 && !case32::wi_row_major() &&
-             case32::kNR == case32::hash_tile_nr() && case32::kMR >= 4 && case32::kNR >= 8;
-    pack2_image_ = env_flag("CP_OCL_MAD24_IMAGE", is_adreno);
-    if (pack2_ && is_adreno && cpm_type_ == Case32OclCpmType::Auto) {
+    /* Packed mad24 (CASE32_MAD24X2, two MACs per mad24). Where the profile prefers it, it also
+       replaces the automatic one-value loop. */
+    pack2_image_ = settings_.mad24_image.value;
+    pack2_ = settings_.mad24_pack.value && pack2_blocker_().empty();
+    if (pack2_ && settings_.mad24_pack_sets_cpm) {
         resolved_cpm_type_ = Case32OclCpmType::Mad24;
+        cpm_source_ = "profile";
     }
 
-    std::vector<Case32OclDotBackend> candidates;
-    if (issue_mode_ == 1 && dot_policy_ != Case32OclDotPolicy::PinWmma &&
-        dot_policy_ != Case32OclDotPolicy::PinDpas) {
-        /* --ocl-issue broadcast: force CLBlast cpm (beignet-fix scalar nest). */
-        candidates = {Case32OclDotBackend::Scalar};
-    } else {
-        candidates = select_dot_backends(dot_policy_, vendor_is_amd, ocl_.has_integer_dot_product,
-                                         vendor_is_amd ? amd_wmma_arch(ocl_.device_name) : 0);
-    }
+    const std::vector<Case32OclDotBackend> &candidates = settings_.dot.value;
 
     bool built = false;
     for (Case32OclDotBackend backend : candidates) {
@@ -1048,13 +971,11 @@ bool Case33GemmOcl::configure_dpas_(const char *label) {
         return false;
     };
     const IntelDpasInfo info = query_intel_dpas(ocl_.device);
-    const bool vendor_amd = ocl_.vendor_name.find("AMD") != std::string::npos ||
-                            ocl_.vendor_name.find("Advanced Micro") != std::string::npos;
     const int emulate = env_int("CP_OCL_DPAS_EMULATE", 0);
     dpas_emulate_ = false;
     int sg = info.sub_group;
     if (!info.extension) {
-        if (vendor_amd && (emulate == 8 || emulate == 16)) {
+        if (profile_.vendor == OclVendor::Amd && (emulate == 8 || emulate == 16)) {
             dpas_emulate_ = true;
             sg = emulate;
         } else {

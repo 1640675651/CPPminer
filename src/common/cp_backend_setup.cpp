@@ -174,10 +174,10 @@ int cp_apply_backend_options(CpOptions* o)
         cp_worker_set_ocl_dot_policy(o->ocl_dot_policy);
     if(o->ocl_cpm_type != 0)
         cp_worker_set_ocl_cpm_type(o->ocl_cpm_type);
-    if(o->ocl_lds)
-        cp_worker_set_ocl_lds(1);
-    if(o->ocl_double_buff)
-        cp_worker_set_ocl_double_buff(1);
+    if(o->ocl_lds >= 0)
+        cp_worker_set_ocl_lds(o->ocl_lds);
+    if(o->ocl_double_buff >= 0)
+        cp_worker_set_ocl_double_buff(o->ocl_double_buff);
 #endif
 #if (defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL) || (defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN)
     /* Default off on both backends. low saves a CPU core on oneDNN, but the A770 driver's sleeping wait
@@ -299,13 +299,9 @@ int cp_pearl_backend_setup(CpOptions* o)
     cp_worker_apply_backend_defaults();
     cp_worker_set_period_gemm(!o->no_period_gemm);
 #if defined(CP_ENABLE_OPENCL) && CP_ENABLE_OPENCL
-    if(cp_worker_backend_id() == CP_BACKEND_OPENCL
-       && o->batch_size == CP_PERIOD_BATCH_DEFAULT){
-        o->batch_size = CP_MACRO_BATCH_DEFAULT;
-    }
-    /* Resolve tile (incl. broadcast auto 4x8) before mode banner / fee tile counts. */
+    /* Resolve the device's tile and batch before mode banner / fee tile counts. */
     if(cp_worker_backend_id() == CP_BACKEND_OPENCL){
-        cp_worker_configure_ocl_tile(o->devs[0]);
+        o->batch_size = cp_worker_configure_ocl(o->devs[0], o->batch_size_set ? o->batch_size : 0);
         cp_worker_apply_backend_defaults();
     }
 #endif
